@@ -54,6 +54,12 @@ def _load_rtmw_wholebody_locked(device: str) -> Any:
 
     import onnxruntime as ort
 
+    if hasattr(ort, "preload_dlls"):
+        try:
+            ort.preload_dlls()
+        except Exception:
+            pass
+
     if device == "cuda":
         if hasattr(ort, "preload_dlls"):
             ort.preload_dlls()

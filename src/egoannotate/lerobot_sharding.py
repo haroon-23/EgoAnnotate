@@ -264,9 +264,7 @@ def pack_sharded_lerobot_v3(
             ),
             meta_dir / "tasks.parquet",
         )
-        with (meta_dir / "tasks.jsonl").open("w", encoding="utf-8") as fh:
-            for txt, idx in tasks_sorted:
-                fh.write(json.dumps({"task_index": idx, "task": txt}) + "\n")
+        (meta_dir / "tasks.jsonl").unlink(missing_ok=True)
 
         if not global_subtasks:
             global_subtasks.append(
@@ -337,9 +335,7 @@ def pack_sharded_lerobot_v3(
             ),
             ep_meta_dir / "file-000.parquet",
         )
-        with (meta_dir / "episodes.jsonl").open("w", encoding="utf-8") as fh:
-            for row in episode_rows:
-                fh.write(json.dumps(row) + "\n")
+        (meta_dir / "episodes.jsonl").unlink(missing_ok=True)
 
         info_out = dict(base_info)
         info_out.update(
