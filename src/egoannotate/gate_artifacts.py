@@ -6,8 +6,10 @@ import hashlib
 import json
 import math
 import os
+import queue
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,6 +20,7 @@ import cv2
 import numpy as np
 
 from src.egoannotate.config import PipelineConfig
+from src.egoannotate.privacy_v3 import probe_nvenc_available
 from src.egoannotate.schemas import EpisodeIR, FrameAnnotation, HandState
 
 DEFAULT_GATE_ROBOTS: tuple[str, ...] = (
@@ -1037,16 +1040,57 @@ def prepare_annotations_and_retargeting(
     )
 
 
+class _AsyncFfmpegPipe:
+    """Non-blocking background stdin feeder for concurrent NVENC/x264 encoding."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], max_queued: int = 8) -> None:
+        self._proc = proc
+        self._q: queue.Queue[bytes | None] = queue.Queue(maxsize=max_queued)
+        self._err: BaseException | None = None
+        self._thread = threading.Thread(target=self._drain, daemon=True)
+        self._thread.start()
+
+    def _drain(self) -> None:
+        assert self._proc.stdin is not None
+        try:
+            while True:
+                buf = self._q.get()
+                if buf is None:
+                    break
+                self._proc.stdin.write(buf)
+        except BaseException as exc:
+            self._err = exc
+        finally:
+            try:
+                self._proc.stdin.close()
+            except OSError:
+                pass
+
+    def write(self, data: bytes) -> None:
+        if self._err is not None:
+            raise RuntimeError(f"Deliverable ffmpeg pipe failed: {self._err}") from self._err
+        self._q.put(data)
+
+    def close(self) -> int:
+        self._q.put(None)
+        self._thread.join()
+        rc = self._proc.wait()
+        if self._err is not None:
+            raise RuntimeError(f"Deliverable ffmpeg pipe failed: {self._err}") from self._err
+        return rc
+
+
 def _open_ffmpeg_writer(
     width: int,
     height: int,
     fps: float,
     dst_path: Path,
     crf: int = 24,
-) -> subprocess.Popen[bytes]:
+) -> _AsyncFfmpegPipe:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary required for deliverable video rendering.")
+    use_nvenc = probe_nvenc_available(ffmpeg)
     cmd = [
         ffmpeg,
         "-y",
@@ -1064,20 +1108,13 @@ def _open_ffmpeg_writer(
         f"{fps:.6f}",
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-an",
-        str(dst_path),
     ]
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    if use_nvenc:
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf)])
+    else:
+        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-crf", str(crf)])
+    cmd.extend(["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(dst_path)])
+    return _AsyncFfmpegPipe(subprocess.Popen(cmd, stdin=subprocess.PIPE))
 
 
 def _draw_hand_skeleton_overlay(
@@ -1221,7 +1258,7 @@ def _render_distinct_deliverables(
                         1,
                         cv2.LINE_AA,
                     )
-            p_ov.stdin.write(ov.tobytes())
+            p_ov.write(ov.tobytes())
 
             # 2. side_by_side.mp4 (left: sanitized ego; right: live kinematic trajectory + tactile telemetry)
             sbs = np.full((sbs_h, sbs_w, 3), 22, dtype=np.uint8)
@@ -1269,7 +1306,7 @@ def _render_distinct_deliverables(
                     bar_w = int(np.clip(float(b_val), 0.0, 1.0) * 340)
                     cv2.rectangle(sbs, (px0 + 115, yy), (px0 + 455, yy + 16), (48, 56, 68), -1)
                     cv2.rectangle(sbs, (px0 + 115, yy), (px0 + 115 + bar_w, yy + 16), b_col, -1)
-            p_sbs.stdin.write(sbs.tobytes())
+            p_sbs.write(sbs.tobytes())
 
             # 3. multi_embodiment_proof.mp4 (2x2 live 4-robot joint & kinematic proof dashboard)
             me = np.full((me_h, me_w, 3), 16, dtype=np.uint8)
@@ -1314,14 +1351,12 @@ def _render_distinct_deliverables(
                     x_a, x_b = (mid_x, mid_x + dx) if dx >= 0 else (mid_x + dx, mid_x)
                     cv2.rectangle(me, (x_a, by + 2), (x_b, by + 16), col, -1)
                     cv2.line(me, (mid_x, by), (mid_x, by + 18), (220, 220, 220), 1)
-            p_me.stdin.write(me.tobytes())
+            p_me.write(me.tobytes())
             fi += 1
     finally:
         cap.release()
-        for proc in (p_ov, p_sbs, p_me):
-            assert proc.stdin is not None
-            proc.stdin.close()
-            rc = proc.wait()
+        for pipe in (p_ov, p_sbs, p_me):
+            rc = pipe.close()
             if rc != 0:
                 raise RuntimeError(f"Deliverable video ffmpeg encode failed with exit code {rc}")
 

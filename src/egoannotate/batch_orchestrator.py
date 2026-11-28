@@ -263,6 +263,18 @@ def _gpu_worker_loop(
     if device_str.startswith("cuda:"):
         gpu_index = device_str.split(":", 1)[1]
         os.environ["CUDA_VISIBLE_DEVICES"] = gpu_index
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+    os.environ.setdefault("MKL_NUM_THREADS", "2")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    import cv2
+    import torch
+
+    cv2.setNumThreads(2)
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
 
     from src.egoannotate.config import load_config
     from src.egoannotate.pipeline_v3 import EgoAnnotateV3Pipeline

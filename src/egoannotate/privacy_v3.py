@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,6 +17,7 @@ import torch.nn.functional as F
 from src.egoannotate.config import PrivacyConfig
 
 _NVENC_PROBED: bool | None = None
+_HAAR_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="privacy_haar")
 
 
 def probe_nvenc_available(ffmpeg_bin: str | None = None) -> bool:
@@ -149,9 +151,9 @@ def _gaussian_blur_cuda(roi_f32: np.ndarray, sigma: float) -> np.ndarray:
     kh = k1d.view(1, 1, 1, -1).expand(3, 1, 1, -1)
     kv = k1d.view(1, 1, -1, 1).expand(3, 1, -1, 1)
     with torch.inference_mode():
-        t = F.pad(t, (rad, rad, 0, 0), mode="reflect")
+        t = F.pad(t, (rad, rad, 0, 0), mode="replicate")
         t = F.conv2d(t, kh, groups=3)
-        t = F.pad(t, (0, 0, rad, rad), mode="reflect")
+        t = F.pad(t, (0, 0, rad, rad), mode="replicate")
         t = F.conv2d(t, kv, groups=3)
     return t.squeeze(0).permute(1, 2, 0).detach().cpu().numpy().astype(np.float32)
 
@@ -256,6 +258,33 @@ def _detect_face_boxes_fullres(
 ) -> list[tuple[int, int, int, int]]:
     h, w = bgr.shape[:2]
     boxes: list[tuple[int, int, int, int]] = []
+
+    # Dispatch GIL-free OpenCV Haar cascades concurrently with MediaPipe at 960px (exact g16 parity)
+    haar_futures: list[Any] = []
+    inv = 1.0
+    sw = w
+    if haar_frontals or haar_profile is not None:
+        sc = min(1.0, 960.0 / max(float(w), 1.0))
+        small = cv2.resize(bgr, (int(w * sc), int(h * sc))) if sc < 1.0 else bgr
+        sw = small.shape[1]
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        inv = 1.0 / max(sc, 1e-6)
+
+        def _run_frontal(cas: Any) -> list[tuple[int, int, int, int]]:
+            return [(int(x), int(y), int(ww), int(hh)) for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))]
+
+        def _run_profile(cas: Any) -> list[tuple[int, int, int, int]]:
+            out_b = [(int(x), int(y), int(ww), int(hh)) for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))]
+            g_flip = cv2.flip(gray, 1)
+            for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40)):
+                out_b.append((int(sw - (x + ww)), int(y), int(ww), int(hh)))
+            return out_b
+
+        for cas in haar_frontals or []:
+            haar_futures.append(_HAAR_POOL.submit(_run_frontal, cas))
+        if haar_profile is not None:
+            haar_futures.append(_HAAR_POOL.submit(_run_profile, haar_profile))
+
     res = detector.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     for d in res.detections or []:
         bb = d.location_data.relative_bounding_box
@@ -266,32 +295,16 @@ def _detect_face_boxes_fullres(
         if (x2 - x1) >= 8 and (y2 - y1) >= 8:
             boxes.append((x1, y1, x2, y2))
 
-    # Dual-detector pass at DETECT_WIDTH=960 matching g16_privacy_dual_detector.py
-    if haar_frontals or haar_profile is not None:
-        sc = min(1.0, 960.0 / max(float(w), 1.0))
-        small = cv2.resize(bgr, (int(w * sc), int(h * sc))) if sc < 1.0 else bgr
-        sh, sw = small.shape[:2]
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        inv = 1.0 / max(sc, 1e-6)
+    if haar_futures:
         max_haar_area = 0.20 * float(w * h)
-
-        def _add_haar(x: int, y: int, ww: int, hh: int) -> None:
-            fx1 = max(0, round(x * inv))
-            fy1 = max(0, round(y * inv))
-            fx2 = min(w, round((x + ww) * inv))
-            fy2 = min(h, round((y + hh) * inv))
-            if (fx2 - fx1) >= 12 and (fy2 - fy1) >= 12 and float((fx2 - fx1) * (fy2 - fy1)) <= max_haar_area:
-                boxes.append((fx1, fy1, fx2, fy2))
-
-        for cas in haar_frontals or []:
-            for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40)):
-                _add_haar(int(x), int(y), int(ww), int(hh))
-        if haar_profile is not None:
-            for x, y, ww, hh in haar_profile.detectMultiScale(gray, 1.1, 5, minSize=(40, 40)):
-                _add_haar(int(x), int(y), int(ww), int(hh))
-            g_flip = cv2.flip(gray, 1)
-            for x, y, ww, hh in haar_profile.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40)):
-                _add_haar(int(sw - (x + ww)), int(y), int(ww), int(hh))
+        for fut in haar_futures:
+            for x, y, ww, hh in fut.result():
+                fx1 = max(0, round(x * inv))
+                fy1 = max(0, round(y * inv))
+                fx2 = min(w, round((x + ww) * inv))
+                fy2 = min(h, round((y + hh) * inv))
+                if (fx2 - fx1) >= 12 and (fy2 - fy1) >= 12 and float((fx2 - fx1) * (fy2 - fy1)) <= max_haar_area:
+                    boxes.append((fx1, fy1, fx2, fy2))
     return boxes
 
 
@@ -327,18 +340,24 @@ def _find_unblurred_face_hits(
     )
     haar_frontals, haar_profile = _load_haar_cascades() if include_dual_stride else ([], None)
     hits: dict[int, list[tuple[int, int, int, int]]] = {}
+    target_idxs = sorted(idx_set)
+    ptr = 0
+    cur = 0
     try:
-        for fi_int in sorted(idx_set):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fi_int)
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                continue
-            all_boxes = _detect_face_boxes_fullres(bgr, det, haar_frontals, haar_profile)
-            bad_boxes = [
-                b for b in all_boxes if (include_dual_stride or _box_laplacian_var(bgr, b) > max_lap_var)
-            ]
-            if bad_boxes:
-                hits[fi_int] = bad_boxes
+        while ptr < len(target_idxs):
+            if not cap.grab():
+                break
+            if cur == target_idxs[ptr]:
+                ok, bgr = cap.retrieve()
+                ptr += 1
+                if ok and bgr is not None:
+                    all_boxes = _detect_face_boxes_fullres(bgr, det, haar_frontals, haar_profile)
+                    bad_boxes = [
+                        b for b in all_boxes if (include_dual_stride or _box_laplacian_var(bgr, b) > max_lap_var)
+                    ]
+                    if bad_boxes:
+                        hits[cur] = bad_boxes
+            cur += 1
     finally:
         cap.release()
         det.close()
