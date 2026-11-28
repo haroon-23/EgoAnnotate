@@ -264,20 +264,33 @@ def _detect_face_boxes_fullres(
     inv = 1.0
     sw = w
     if haar_frontals or haar_profile is not None:
-        sc = min(1.0, 960.0 / max(float(w), 1.0))
-        small = cv2.resize(bgr, (int(w * sc), int(h * sc))) if sc < 1.0 else bgr
-        sw = small.shape[1]
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        inv = 1.0 / max(sc, 1e-6)
+        haar_scale = min(1.0, 960.0 / max(float(w), float(h), 1.0))
+        if haar_scale < 0.999:
+            hw, hh_im = max(64, int(round(w * haar_scale))), max(64, int(round(h * haar_scale)))
+            gray = cv2.cvtColor(cv2.resize(bgr, (hw, hh_im), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+            inv_s = 1.0 / haar_scale
+        else:
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            hw, inv_s = w, 1.0
+        g_flip = cv2.flip(gray, 1) if haar_profile is not None else None
+        min_sz = max(20, int(round(40 * haar_scale)))
 
         def _run_frontal(cas: Any) -> list[tuple[int, int, int, int]]:
-            return [(int(x), int(y), int(ww), int(hh)) for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))]
+            return [
+                (int(round(x * inv_s)), int(round(y * inv_s)), int(round(ww * inv_s)), int(round(hh * inv_s)))
+                for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(min_sz, min_sz))
+            ]
 
         def _run_profile(cas: Any) -> list[tuple[int, int, int, int]]:
-            out_b = [(int(x), int(y), int(ww), int(hh)) for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))]
-            g_flip = cv2.flip(gray, 1)
-            for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40)):
-                out_b.append((int(sw - (x + ww)), int(y), int(ww), int(hh)))
+            out_b = [
+                (int(round(x * inv_s)), int(round(y * inv_s)), int(round(ww * inv_s)), int(round(hh * inv_s)))
+                for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(min_sz, min_sz))
+            ]
+            assert g_flip is not None
+            for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(min_sz, min_sz)):
+                out_b.append(
+                    (int(round((hw - (x + ww)) * inv_s)), int(round(y * inv_s)), int(round(ww * inv_s)), int(round(hh * inv_s)))
+                )
             return out_b
 
         for cas in haar_frontals or []:
@@ -429,7 +442,7 @@ def export_sanitized_mp4(
     dst_video: Path,
     cfg: PrivacyConfig,
     crf: int = 25,
-    detect_stride: int = 2,
+    detect_stride: int = 4,
     target_fps: float | None = None,
 ) -> dict[str, Any]:
     """Stream video 0..N-1 with face/OCR redaction, CFR resample, audio strip, and verification."""
@@ -505,7 +518,7 @@ def export_sanitized_mp4(
                     found = _detect_face_boxes_fullres(fr, face_det, haar_frontals, haar_profile)
                     if found:
                         active_boxes = found
-                        hold_counter = max(3, detect_stride + 2)
+                        hold_counter = max(6, detect_stride + 3)
                     elif hold_counter > 0:
                         hold_counter -= 1
                     else:

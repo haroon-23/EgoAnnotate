@@ -653,7 +653,7 @@ def _solve_robot_pybullet_urdf(
                     upperLimits=all_hi,
                     jointRanges=all_rng,
                     restPoses=cur_rest,
-                    maxNumIterations=32,
+                    maxNumIterations=32 if t == 0 else 20,
                     residualThreshold=1e-4,
                     physicsClientId=cid,
                 )
@@ -666,7 +666,7 @@ def _solve_robot_pybullet_urdf(
                     upperLimits=all_hi,
                     jointRanges=all_rng,
                     restPoses=cur_rest,
-                    maxNumIterations=32,
+                    maxNumIterations=32 if t == 0 else 20,
                     residualThreshold=1e-4,
                     physicsClientId=cid,
                 )

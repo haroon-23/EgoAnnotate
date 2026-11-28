@@ -355,16 +355,53 @@ class RTMWWholeBodyHandTracker:
         timestamp_s: float,
     ) -> tuple[HandState, HandState, UpperBodyState | None]:
         if self._rtm_wholebody is not None:
-            kpts, scores = self._rtm_wholebody(bgr)
-            if (kpts is None or len(kpts) == 0) and hasattr(self._rtm_wholebody, "pose_model"):
-                h_im, w_im = bgr.shape[:2]
+            wb = self._rtm_wholebody
+            h_im, w_im = bgr.shape[:2]
+            if hasattr(wb, "det_model") and hasattr(wb, "pose_model"):
+                import os as _os
+                det_stride = max(1, int(_os.environ.get("EGOANNOTATE_RTMW_DET_STRIDE", "5")))
+                f_idx = int(getattr(self, "_rtmw_frame_idx", 0))
+                self._rtmw_frame_idx = f_idx + 1
+                cached_box = getattr(self, "_rtmw_cached_bbox", None)
+                used_cache = cached_box is not None and (f_idx % det_stride != 0)
+                if not used_cache:
+                    raw_boxes = wb.det_model(bgr)
+                    if raw_boxes is not None and len(raw_boxes) > 0:
+                        b0 = np.asarray(raw_boxes[0], dtype=np.float32).reshape(-1)[:4]
+                        px = 0.08 * max(1.0, float(b0[2] - b0[0]))
+                        py = 0.08 * max(1.0, float(b0[3] - b0[1]))
+                        active_box = [
+                            max(0.0, float(b0[0]) - px),
+                            max(0.0, float(b0[1]) - py),
+                            min(float(w_im), float(b0[2]) + px),
+                            min(float(h_im), float(b0[3]) + py),
+                        ]
+                    else:
+                        active_box = [0.0, 0.0, float(w_im), float(h_im)]
+                    self._rtmw_cached_bbox = active_box
+                else:
+                    active_box = cached_box
                 try:
-                    kpts, scores = self._rtm_wholebody.pose_model(
-                        bgr,
-                        bboxes=[[0, 0, w_im, h_im]],
-                    )
+                    kpts, scores = wb.pose_model(bgr, bboxes=[active_box])
                 except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
                     kpts, scores = [], []
+                if used_cache and (kpts is None or len(kpts) == 0):
+                    self._rtmw_cached_bbox = None
+                    try:
+                        kpts, scores = wb.pose_model(bgr, bboxes=[[0, 0, w_im, h_im]])
+                    except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
+                        kpts, scores = [], []
+                elif used_cache and scores is not None and len(scores) > 0:
+                    sc0 = np.asarray(scores[0], dtype=np.float32)
+                    if sc0.shape[0] >= 133 and float(np.max(sc0[91:133])) < 0.20:
+                        self._rtmw_cached_bbox = None
+            else:
+                kpts, scores = wb(bgr)
+                if (kpts is None or len(kpts) == 0) and hasattr(wb, "pose_model"):
+                    try:
+                        kpts, scores = wb.pose_model(bgr, bboxes=[[0, 0, w_im, h_im]])
+                    except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
+                        kpts, scores = [], []
             if kpts is None or len(kpts) == 0:
                 return (
                     HandState(handedness="left", detected=False),

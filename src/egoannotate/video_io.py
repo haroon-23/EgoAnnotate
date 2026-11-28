@@ -181,12 +181,11 @@ def compute_frame_image_quality(bgr: np.ndarray) -> tuple[float, float]:
     """Return (directional_sharpness_var, mean_luma) catching both isotropic defocus and head-pan motion blur."""
     h, w = bgr.shape[:2]
     scale = min(1.0, 480.0 / max(w, 1))
-    small = cv2.resize(bgr, (max(16, int(w * scale)), max(16, int(h * scale))), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(bgr, (max(16, int(w * scale)), max(16, int(h * scale))), interpolation=cv2.INTER_LINEAR)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    kx = np.array([[1.0, -2.0, 1.0]], dtype=np.float64)
-    ky = kx.T
-    dxx = cv2.filter2D(gray, cv2.CV_64F, kx)
-    dyy = cv2.filter2D(gray, cv2.CV_64F, ky)
+    gf = gray.astype(np.float32)
+    dxx = gf[:, :-2] - 2.0 * gf[:, 1:-1] + gf[:, 2:]
+    dyy = gf[:-2, :] - 2.0 * gf[1:-1, :] + gf[2:, :]
     sharpness = 2.0 * min(float(dxx.var()), float(dyy.var()))
     mean_luma = float(gray.mean())
     return sharpness, mean_luma
