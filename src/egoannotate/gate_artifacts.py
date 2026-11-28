@@ -1072,8 +1072,14 @@ class _AsyncFfmpegPipe:
         self._q.put(data)
 
     def close(self) -> int:
-        self._q.put(None)
-        self._thread.join()
+        while self._thread.is_alive():
+            try:
+                self._q.put(None, timeout=0.2)
+                break
+            except queue.Full:
+                if self._err is not None:
+                    break
+        self._thread.join(timeout=15.0)
         rc = self._proc.wait()
         if self._err is not None:
             raise RuntimeError(f"Deliverable ffmpeg pipe failed: {self._err}") from self._err
@@ -1197,7 +1203,6 @@ def _render_distinct_deliverables(
     p_ov = _open_ffmpeg_writer(ov_w, ov_h, fps, ov_path, crf=25)
     p_sbs = _open_ffmpeg_writer(sbs_w, sbs_h, fps, sbs_path, crf=25)
     p_me = _open_ffmpeg_writer(me_w, me_h, fps, me_path, crf=25)
-    assert p_ov.stdin is not None and p_sbs.stdin is not None and p_me.stdin is not None
 
     robot_names = list(DEFAULT_GATE_ROBOTS)
     robot_qs = {rb: prepared.robot_trajs[rb]["q"] for rb in robot_names}
