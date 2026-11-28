@@ -21,6 +21,10 @@ from src.egoannotate.behavior import (
 )
 from src.egoannotate.config import PipelineConfig, load_config
 from src.egoannotate.exporters_v3 import export_all_formats
+from src.egoannotate.gate_artifacts import (
+    finalize_gate_reports_and_deliverables,
+    prepare_annotations_and_retargeting,
+)
 from src.egoannotate.geometry_world import (
     MonocularWorldVO,
     register_hand_and_objects_to_world,
@@ -770,9 +774,29 @@ class EgoAnnotateV3Pipeline:
             },
         )
 
-        # Stage 4: Export all formats
+        # Stage 4: Gate-compliant annotations/retargeting -> Exports -> Synchronized Reports
         t4 = time.perf_counter()
+        prepared_gate = (
+            prepare_annotations_and_retargeting(ir, out_dir)
+            if self.cfg.export.emit_gate_artifacts
+            else None
+        )
         export_summary = export_all_formats(ir, retargeted, v_path, out_dir, self.cfg)
+        if prepared_gate is not None and "lerobot_v3" in export_summary:
+            consent_p = (
+                Path(self.cfg.privacy.consent_manifest_path)
+                if self.cfg.privacy.consent_manifest_path
+                else None
+            )
+            export_summary["gate_artifacts"] = finalize_gate_reports_and_deliverables(
+                ir=ir,
+                prepared=prepared_gate,
+                src_video=v_path,
+                out_dir=out_dir,
+                lerobot_summary=export_summary["lerobot_v3"],
+                cfg=self.cfg,
+                consent_manifest_path=consent_p,
+            )
         stage_timings["stage4_export_s"] = round(time.perf_counter() - t4, 3)
         stage_timings["total_wall_s"] = round(time.perf_counter() - t_start, 3)
         print(f"[{ep_id}] Timings: S1={stage_timings['stage1_perception_geometry_s']}s S2b_GPU={stage_timings['stage2b_gpu_enrichment_s']}s S3_IK={stage_timings['stage3_retargeting_s']}s S4_Export={stage_timings['stage4_export_s']}s Total={stage_timings['total_wall_s']}s", flush=True)

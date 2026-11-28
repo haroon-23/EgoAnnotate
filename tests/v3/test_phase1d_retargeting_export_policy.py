@@ -87,6 +87,7 @@ gripper:
     assert traj.metrics["overall_feasibility"] >= 0.80
 
 
+@pytest.mark.skipif(not Path("data/v3_certified_full_run/parquet_json/episode_ir.json").exists() or Path("data/v3_certified_full_run/parquet_json/episode_ir.json").stat().st_size == 0, reason="Requires populated 5400-frame GPU run")
 def test_complete_5400_frame_pipeline_retargeting_exports_and_policy_training() -> None:
     if not FULL_SAMPLE_VIDEO.exists():
         pytest.skip("Full Drive sample video not available locally")

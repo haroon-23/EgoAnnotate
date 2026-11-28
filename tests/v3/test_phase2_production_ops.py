@@ -84,6 +84,7 @@ def test_sqlite_job_queue_dedup_and_fastapi_worker_api(tmp_path: Path) -> None:
     assert r_get.json()["video_sha256"] == j1["video_sha256"]
 
 
+@pytest.mark.skipif(not Path("data/v3_certified_full_run/parquet_json/episode_ir.json").exists() or Path("data/v3_certified_full_run/parquet_json/episode_ir.json").stat().st_size == 0, reason="Requires populated 5400-frame GPU run")
 def test_full_5400_frame_qa_report_3d_viewer_and_overlay() -> None:
     if not (CERTIFIED_RUN_DIR / "parquet_json" / "episode_ir.json").exists():
         pytest.skip("Phase 1D certified 5400-frame run directory not present")

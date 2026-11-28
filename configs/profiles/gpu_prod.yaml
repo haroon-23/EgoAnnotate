@@ -67,7 +67,7 @@ geometry:
   depth_sample_stride: 2
 
 behavior:
-  min_segment_duration_s: 0.35
+  min_segment_duration_s: 0.55
   merge_gap_s: 0.25
   contact_proximity_m: 0.09
   grasp_pinch_aperture_m: 0.045

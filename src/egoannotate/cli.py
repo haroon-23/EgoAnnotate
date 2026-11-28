@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bgpu.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod"])
     p_bgpu.add_argument("--max-gpus", type=int, default=None)
     p_bgpu.add_argument("--shard-lerobot", action="store_true")
+    p_bgpu.add_argument("--consent-manifest", type=Path, default=None)
 
     p_ray = sub.add_parser(
         "ray-batch",
@@ -138,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "batch-gpu":
+        import os as _os
+        if args.consent_manifest is not None:
+            _os.environ["EGOANNOTATE_CONSENT_MANIFEST"] = str(args.consent_manifest.resolve())
         mp4s = sorted(args.input_dir.rglob("*.mp4"))
         orch = MultiGPUBatchOrchestrator(
             out_root=args.out,

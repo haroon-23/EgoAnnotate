@@ -232,13 +232,31 @@ def _detect_text_boxes_ppocr(
     return boxes
 
 
+def _load_haar_cascades() -> tuple[list[Any], Any | None]:
+    haar_dir = Path(getattr(cv2.data, "haarcascades", ""))
+    frontals: list[Any] = []
+    for name in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml"):
+        p = haar_dir / name
+        if p.exists():
+            c = cv2.CascadeClassifier(str(p))
+            if not c.empty():
+                frontals.append(c)
+    prof_p = haar_dir / "haarcascade_profileface.xml"
+    prof = cv2.CascadeClassifier(str(prof_p)) if prof_p.exists() else None
+    if prof is not None and prof.empty():
+        prof = None
+    return frontals, prof
+
+
 def _detect_face_boxes_fullres(
     bgr: np.ndarray,
     detector: Any,
+    haar_frontals: list[Any] | None = None,
+    haar_profile: Any | None = None,
 ) -> list[tuple[int, int, int, int]]:
     h, w = bgr.shape[:2]
-    res = detector.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     boxes: list[tuple[int, int, int, int]] = []
+    res = detector.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     for d in res.detections or []:
         bb = d.location_data.relative_bounding_box
         x1 = max(0, round(bb.xmin * w))
@@ -247,6 +265,33 @@ def _detect_face_boxes_fullres(
         y2 = min(h, round((bb.ymin + bb.height) * h))
         if (x2 - x1) >= 8 and (y2 - y1) >= 8:
             boxes.append((x1, y1, x2, y2))
+
+    # Dual-detector pass at DETECT_WIDTH=960 matching g16_privacy_dual_detector.py
+    if haar_frontals or haar_profile is not None:
+        sc = min(1.0, 960.0 / max(float(w), 1.0))
+        small = cv2.resize(bgr, (int(w * sc), int(h * sc))) if sc < 1.0 else bgr
+        sh, sw = small.shape[:2]
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        inv = 1.0 / max(sc, 1e-6)
+        max_haar_area = 0.20 * float(w * h)
+
+        def _add_haar(x: int, y: int, ww: int, hh: int) -> None:
+            fx1 = max(0, round(x * inv))
+            fy1 = max(0, round(y * inv))
+            fx2 = min(w, round((x + ww) * inv))
+            fy2 = min(h, round((y + hh) * inv))
+            if (fx2 - fx1) >= 12 and (fy2 - fy1) >= 12 and float((fx2 - fx1) * (fy2 - fy1)) <= max_haar_area:
+                boxes.append((fx1, fy1, fx2, fy2))
+
+        for cas in haar_frontals or []:
+            for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40)):
+                _add_haar(int(x), int(y), int(ww), int(hh))
+        if haar_profile is not None:
+            for x, y, ww, hh in haar_profile.detectMultiScale(gray, 1.1, 5, minSize=(40, 40)):
+                _add_haar(int(x), int(y), int(ww), int(hh))
+            g_flip = cv2.flip(gray, 1)
+            for x, y, ww, hh in haar_profile.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40)):
+                _add_haar(int(sw - (x + ww)), int(y), int(ww), int(hh))
     return boxes
 
 
@@ -263,29 +308,34 @@ def _find_unblurred_face_hits(
     mp4_path: Path,
     sample_count: int = 25,
     max_lap_var: float = 120.0,
+    include_dual_stride: bool = True,
 ) -> dict[int, list[tuple[int, int, int, int]]]:
-    """Return {frame_idx: [boxes]} for sampled frames with sharp unblurred faces."""
+    """Return {frame_idx: [boxes]} for sampled frames with sharp or dual-detector faces (g10 + g16)."""
     cap = cv2.VideoCapture(str(mp4_path))
     if not cap.isOpened():
         return {}
     total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
-    idxs = np.linspace(0, max(0, total - 1), min(total, sample_count), dtype=int)
+    idx_set = {int(i) for i in np.linspace(0, max(0, total - 1), min(total, sample_count), dtype=int)}
+    if include_dual_stride:
+        g16_idxs = list(range(0, total, 15))
+        if len(g16_idxs) > 240:
+            g16_idxs = [int(i) for i in np.linspace(0, max(0, total - 1), 240)]
+        idx_set.update(g16_idxs)
     det = mp.solutions.face_detection.FaceDetection(
         model_selection=1,
-        min_detection_confidence=0.50,
+        min_detection_confidence=0.35,
     )
+    haar_frontals, haar_profile = _load_haar_cascades() if include_dual_stride else ([], None)
     hits: dict[int, list[tuple[int, int, int, int]]] = {}
     try:
-        for fi in idxs:
-            fi_int = int(fi)
+        for fi_int in sorted(idx_set):
             cap.set(cv2.CAP_PROP_POS_FRAMES, fi_int)
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 continue
+            all_boxes = _detect_face_boxes_fullres(bgr, det, haar_frontals, haar_profile)
             bad_boxes = [
-                b
-                for b in _detect_face_boxes_fullres(bgr, det)
-                if _box_laplacian_var(bgr, b) > max_lap_var
+                b for b in all_boxes if (include_dual_stride or _box_laplacian_var(bgr, b) > max_lap_var)
             ]
             if bad_boxes:
                 hits[fi_int] = bad_boxes
@@ -337,9 +387,9 @@ def _heal_surviving_hits(
                     _apply_redaction(
                         fr,
                         bx,
-                        sigma=45.0,
-                        pad=48,
-                        mean_blend=0.85,
+                        sigma=36.0,
+                        pad=14,
+                        mean_blend=0.82,
                         use_gpu=cfg.use_gpu_blur,
                     )
             proc.stdin.write(fr.tobytes())
@@ -396,6 +446,7 @@ def export_sanitized_mp4(
         if cfg.enable_face_blur
         else None
     )
+    haar_frontals, haar_profile = _load_haar_cascades() if cfg.enable_face_blur else ([], None)
     ocr_engine = _load_optional_ppocr_detector() if cfg.enable_ocr_blur else None
     active_boxes: list[tuple[int, int, int, int]] = []
     active_ocr_boxes: list[tuple[int, int, int, int]] = []
@@ -403,8 +454,11 @@ def export_sanitized_mp4(
     ocr_hold_counter = 0
     total_written = 0
     blurred_frames = 0
+    face_detections_redacted = 0
+    blurred_area_sum = 0.0
+    frame_area = float(max(w * h, 1))
     text_regions_blurred = 0
-    base_sigma = max(float(cfg.blur_sigma), 32.0)
+    base_sigma = max(float(cfg.blur_sigma), 30.0)
 
     src_idx = 0
     next_emit_t = 0.0
@@ -429,7 +483,7 @@ def export_sanitized_mp4(
 
             if face_det is not None:
                 if total_written % max(1, detect_stride) == 0:
-                    found = _detect_face_boxes_fullres(fr, face_det)
+                    found = _detect_face_boxes_fullres(fr, face_det, haar_frontals, haar_profile)
                     if found:
                         active_boxes = found
                         hold_counter = max(3, detect_stride + 2)
@@ -439,16 +493,22 @@ def export_sanitized_mp4(
                         active_boxes = []
 
                 if active_boxes:
+                    frame_blur_px = 0.0
                     for bx in active_boxes:
                         _apply_redaction(
                             fr,
                             bx,
                             sigma=base_sigma,
-                            pad=36,
-                            mean_blend=0.40,
+                            pad=14,
+                            mean_blend=0.55,
                             use_gpu=cfg.use_gpu_blur,
                         )
+                        bw = min(w, bx[2] + 14) - max(0, bx[0] - 14)
+                        bh = min(h, bx[3] + 14) - max(0, bx[1] - 14)
+                        frame_blur_px += float(max(0, bw) * max(0, bh))
                     blurred_frames += emit_count
+                    face_detections_redacted += len(active_boxes) * emit_count
+                    blurred_area_sum += min(1.0, frame_blur_px / frame_area) * emit_count
 
             if ocr_engine is not None:
                 if total_written % max(1, detect_stride * 3) == 0:
@@ -504,11 +564,14 @@ def export_sanitized_mp4(
         "output_fps": round(out_fps, 4),
         "encoder_used": encoder_used,
         "frames_blurred": blurred_frames,
+        "face_detections_redacted": face_detections_redacted,
+        "mean_blurred_area_frac": round(blurred_area_sum / max(total_written, 1), 6),
         "ocr_blur_enabled": bool(cfg.enable_ocr_blur and ocr_engine is not None),
         "text_regions_blurred": text_regions_blurred,
         "heal_passes": heal_passes,
         "audio_stripped": cfg.strip_audio,
         "verified_unblurred_faces": unblurred_audit,
+        "unblurred_faces_remaining": unblurred_audit,
         "privacy_pass": bool(unblurred_audit == 0),
     }
 

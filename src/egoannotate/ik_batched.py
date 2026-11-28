@@ -118,10 +118,9 @@ def compute_chain_reach_bounds(chain: Sequence[Any]) -> tuple[np.ndarray, float,
     for k in range(first_act + 1):
         anchor = anchor + origins[k]
     link_lengths = [float(np.linalg.norm(origins[k])) for k in range(first_act + 1, len(origins))]
-    max_reach = float(sum(link_lengths))
-    if max_reach < 1e-3:
-        max_reach = float(sum(float(np.linalg.norm(o)) for o in origins))
-    max_reach = max(max_reach, 0.15)
+    chain_reach = float(sum(link_lengths))
+    total_reach = chain_reach if chain_reach >= 1e-3 else float(sum(float(np.linalg.norm(o)) for o in origins))
+    max_reach = max(total_reach, 0.15)
     min_reach = min(0.08, 0.15 * max_reach)
     return anchor.astype(np.float32), min_reach, max_reach
 

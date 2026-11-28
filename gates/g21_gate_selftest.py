@@ -200,7 +200,7 @@ def main():
         except Exception: pass
         g16x = ["--stride", "10", "--dump", "12"] + ([] if mp_ok else ["--allow-single-detector"])
         if not mp_ok: print("  NOTE: mediapipe legacy face detection unavailable here: g16 self-test runs single-detector (Haar). Install mediapipe==0.10.21 for the full dual-detector test.")
-        gx = lambda root: {"g14_cross_report_parity.py": [], "g15_semantic_video_distinctness.py": [], "g16_privacy_dual_detector.py": g16x + ["--repo", str(root / "repo")],
+        gx = lambda root: {"g14_cross_report_parity.py": [], "g15_semantic_video_distinctness.py": [], "g16_privacy_dual_detector.py": g16x + ["--source", str(root / "repo" / "data" / "raw_videos" / "ep_a.mp4")],
                            "g17_metadata_flag_parity.py": [], "g18_gold_set_thresholds.py": ["--gold", str(root / "gold_set.json"), "--min-counts", json.dumps(dict(hands=100, contact=100, boundary_clips=3, caption_ratings=12, head_frames=10))],
                            "g19_stale_artifact_chain.py": ["--repo", str(root / "repo")], "g20_four_robot_independent.py": ["--repo", str(root / "repo"), "--output-root", str(root / "out")]}
         gates = list(gx(base))

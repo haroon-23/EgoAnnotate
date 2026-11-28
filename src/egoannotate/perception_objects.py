@@ -130,21 +130,19 @@ class OpenCVManipulatedObjectTracker:
         mask_frac: float,
         obj_cam: np.ndarray,
     ) -> _TrackedObj:
-        best_tid: int | None = None
-        best_score = 0.0
+        candidates: list[tuple[float, int]] = []
         for tid, tr in self._tracks.items():
             if frame_idx - tr.last_seen_frame > 30:
                 continue
             iou = _bbox_iou(tr.bbox_xyxy, bbox)
             c_old = np.array([0.5 * (tr.bbox_xyxy[0] + tr.bbox_xyxy[2]), 0.5 * (tr.bbox_xyxy[1] + tr.bbox_xyxy[3])])
             c_new = np.array([0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])])
-            dist_score = max(0.0, 1.0 - float(np.linalg.norm(c_old - c_new)) / max(float(self.intrinsics.width) * 0.25, 1.0))
-            sim = 0.65 * iou + 0.35 * dist_score
-            if sim > best_score:
-                best_score = sim
-                best_tid = tid
+            dist_sim = max(0.0, 1.0 - float(np.linalg.norm(c_old - c_new)) / max(float(self.intrinsics.width) * 0.25, 1.0))
+            sim = 0.65 * iou + 0.35 * dist_sim
+            candidates.append((sim, tid))
 
-        if best_tid is not None and best_score >= 0.25:
+        best_sim, best_tid = max(candidates, default=(0.0, -1))
+        if best_tid >= 0 and best_sim >= 0.25:
             tr = self._tracks[best_tid]
             tr.bbox_xyxy = bbox
             tr.mask_area_frac = mask_frac
@@ -173,7 +171,7 @@ class OpenCVManipulatedObjectTracker:
         right_hand: HandState,
     ) -> list[ManipulatedObjectState]:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        results_by_tid: dict[int, ManipulatedObjectState] = {}
+        objects_by_tid: dict[int, ManipulatedObjectState] = {}
 
         for side, hand in (("left", left_hand), ("right", right_hand)):
             det = self._extract_object_near_hand(bgr, gray, hand, side)
@@ -183,13 +181,13 @@ class OpenCVManipulatedObjectTracker:
             tr = self._match_or_create_track(frame_idx, bbox, mask_frac, obj_cam)
             closed_hand = float(np.mean(hand.finger_curls_5d)) > 0.32 or hand.gripper_aperture_m < 0.08
             in_hand_flag = side if closed_hand else "none"
-            if tr.track_id in results_by_tid:
-                existing = results_by_tid[tr.track_id]
+            existing = objects_by_tid.get(tr.track_id)
+            if existing is not None:
                 if existing.in_hand != "none" and in_hand_flag != "none" and existing.in_hand != in_hand_flag:
                     existing.in_hand = "both"
             else:
                 obj_state = "held" if in_hand_flag != "none" else "approached"
-                results_by_tid[tr.track_id] = ManipulatedObjectState(
+                objects_by_tid[tr.track_id] = ManipulatedObjectState(
                     track_id=tr.track_id,
                     label=tr.label,
                     score=round(score, 4),
@@ -207,7 +205,7 @@ class OpenCVManipulatedObjectTracker:
             del self._tracks[tid]
 
         self._prev_gray = gray
-        return list(results_by_tid.values())
+        return list(objects_by_tid.values())
 
 
 @register_backend(

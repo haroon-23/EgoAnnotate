@@ -166,6 +166,7 @@ class ExportConfig(BaseModel):
     include_groot_modality_json: bool = True
     sharded_lerobot_v3: bool = True
     generate_dataset_card: bool = True
+    emit_gate_artifacts: bool = True
     video_crf: int = Field(default=24, ge=14, le=35)
     render_qa_overlay: bool = True
     export_3d_viewer: bool = True
@@ -180,6 +181,7 @@ class PrivacyConfig(BaseModel):
     use_gpu_blur: bool = True
     use_nvenc: bool = True
     blur_sigma: float = Field(default=28.0, ge=5.0, le=80.0)
+    consent_manifest_path: str | None = None
 
 
 class PipelineConfig(BaseModel):

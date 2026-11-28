@@ -333,7 +333,7 @@ class RTMWWholeBodyHandTracker:
         pitch = math.degrees(math.atan2(ls[1] + rs[1], 2.0 * z_nom))
         return UpperBodyState(
             detected=True,
-            confidence=round(float(np.mean(scores[list(idxs)])), 4),
+            confidence=round(float(np.clip(np.mean(scores[list(idxs)]), 0.0, 1.0)), 4),
             left_shoulder_cam=ls,
             right_shoulder_cam=rs,
             left_elbow_cam=_pt(7),

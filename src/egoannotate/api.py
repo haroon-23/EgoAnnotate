@@ -24,6 +24,7 @@ def annotate_video(
     config_path: str | Path | None = None,
     external_tactile_path: str | Path | None = None,
     calibration_yaml: str | Path | None = None,
+    consent_manifest_path: str | Path | None = None,
     episode_id: str | None = None,
     generate_qa_artifacts: bool = True,
 ) -> dict[str, Any]:
@@ -33,6 +34,8 @@ def annotate_video(
         overrides.setdefault("tactile", {})["external_tactile_path"] = str(external_tactile_path)
     if calibration_yaml is not None:
         overrides.setdefault("geometry", {})["calibration_yaml"] = str(calibration_yaml)
+    if consent_manifest_path is not None:
+        overrides.setdefault("privacy", {})["consent_manifest_path"] = str(consent_manifest_path)
 
     cfg: PipelineConfig = load_config(
         config_path=Path(config_path) if config_path else None,

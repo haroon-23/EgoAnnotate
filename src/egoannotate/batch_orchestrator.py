@@ -501,23 +501,23 @@ class MultiGPUBatchOrchestrator:
             for p in procs:
                 p.join(timeout=10.0)
 
-            for item in work_items:
-                if item.episode_id not in results:
-                    msg = "Worker process exited unexpectedly before reporting result"
-                    self.ledger.transition(item.manifest_id, "FAILED_DLQ", error_message=msg)
-                    self.dlq.record(
-                        item.manifest_id,
-                        item.episode_id,
-                        Path(item.video_path),
-                        msg,
-                        msg,
-                        batch_scale=0.5,
-                    )
-                    results[item.episode_id] = {
-                        "status": "FAILED_DLQ",
-                        "file": Path(item.video_path).name,
-                        "error": msg,
-                    }
+            unreported_items = [item for item in work_items if item.episode_id not in results]
+            for item in unreported_items:
+                msg = "Worker process exited unexpectedly before reporting result"
+                self.ledger.transition(item.manifest_id, "FAILED_DLQ", error_message=msg)
+                self.dlq.record(
+                    item.manifest_id,
+                    item.episode_id,
+                    Path(item.video_path),
+                    msg,
+                    msg,
+                    batch_scale=0.5,
+                )
+                results[item.episode_id] = {
+                    "status": "FAILED_DLQ",
+                    "file": Path(item.video_path).name,
+                    "error": msg,
+                }
 
         ordered_results = dict(sorted(results.items()))
         self.summary_path.write_text(json.dumps(ordered_results, indent=2), encoding="utf-8")

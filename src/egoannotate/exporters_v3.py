@@ -14,6 +14,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.egoannotate.config import PipelineConfig
+import cv2
+from src.egoannotate.gate_artifacts import ACTION_30_NAMES, STATE_30_NAMES
 from src.egoannotate.privacy_v3 import export_sanitized_mp4
 from src.egoannotate.registry import REGISTRY
 from src.egoannotate.retargeting_v3 import EmbodimentTrajectory
@@ -245,12 +247,14 @@ def export_lerobot_v3(
         "observation.state": {
             "dtype": "float32",
             "shape": [30],
+            "names": list(STATE_30_NAMES),
             "units": "meters_rot6d_unitless",
             "coordinate_frame": "world_z_up",
         },
         "action": {
             "dtype": "float32",
             "shape": [30],
+            "names": list(ACTION_30_NAMES),
             "units": "delta_state_per_step",
             "coordinate_frame": "world_z_up",
         },
@@ -310,8 +314,7 @@ def export_lerobot_v3(
     }
     (meta_dir / "stats.json").write_text(json.dumps(stats_json, indent=2), encoding="utf-8")
 
-    with open(meta_dir / "tasks.jsonl", "w", encoding="utf-8") as f:
-        f.writelines(json.dumps(row) + "\n" for row in tasks_list)
+    (meta_dir / "tasks.jsonl").unlink(missing_ok=True)
     pq.write_table(
         pa.table(
             {
@@ -359,7 +362,7 @@ def export_lerobot_v3(
         "domain_taxonomy": ir.language.domain_taxonomy,
         "depth_provenance": ir.scale_provenance.depth_provenance,
     }
-    (meta_dir / "episodes.jsonl").write_text(json.dumps(ep_meta) + "\n", encoding="utf-8")
+    (meta_dir / "episodes.jsonl").unlink(missing_ok=True)
     pq.write_table(
         pa.table(
             {
@@ -502,10 +505,41 @@ def export_rlds_oxe(
     return {"root": str(rlds_dir), "npz": str(npz_path), "steps": n}
 
 
+def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 36) -> np.ndarray | None:
+    if not video_path.exists():
+        return None
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 64)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 36)
+    tw = max(32, round(target_h * float(w) / max(float(h), 1.0)))
+    th = max(24, target_h)
+    arr = np.zeros((max(n_frames, 1), th, tw, 3), dtype=np.uint8)
+    idx = 0
+    last_rgb: np.ndarray | None = None
+    try:
+        while idx < n_frames:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            rgb = cv2.cvtColor(cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+            arr[idx] = rgb
+            last_rgb = rgb
+            idx += 1
+        while idx < n_frames and last_rgb is not None:
+            arr[idx] = last_rgb
+            idx += 1
+    finally:
+        cap.release()
+    return arr[:n_frames] if idx > 0 else None
+
+
 def export_canonical_hdf5(
     ir: EpisodeIR,
     retargeted: dict[str, EmbodimentTrajectory],
     out_dir: Path,
+    sanitized_mp4: Path | None = None,
 ) -> dict[str, Any]:
     """Export gzip-compressed canonical HDF5 containing IR world streams + all retargeted embodiments."""
     h5_path = out_dir / "episode_canonical.h5"
@@ -526,6 +560,19 @@ def export_canonical_hdf5(
         )
         hf.attrs["robot_readiness_score"] = float(ir.quality.robot_readiness_score)
         hf.attrs["task_goal"] = ir.language.task_goal
+
+        if sanitized_mp4 is not None and len(ir.frames) > 0:
+            compact_rgb = _read_compact_video_array(sanitized_mp4, len(ir.frames), target_h=36)
+            if compact_rgb is not None:
+                g_obs = hf.create_group("obs")
+                chunk_t = min(300, max(1, len(compact_rgb)))
+                g_obs.create_dataset(
+                    "image",
+                    data=compact_rgb,
+                    chunks=(chunk_t, compact_rgb.shape[1], compact_rgb.shape[2], 3),
+                    compression="gzip",
+                    compression_opts=6,
+                )
 
         g_world = hf.create_group("world")
         for key, arr in arrays.items():
@@ -735,7 +782,8 @@ def export_all_formats(
     if "rlds" in cfg.export.formats:
         summary["rlds"] = export_rlds_oxe(ir, out_dir)
     if "hdf5" in cfg.export.formats:
-        summary["hdf5"] = export_canonical_hdf5(ir, retargeted, out_dir)
+        san_mp4 = Path(summary["lerobot_v3"]["video"]) if "lerobot_v3" in summary else None
+        summary["hdf5"] = export_canonical_hdf5(ir, retargeted, out_dir, sanitized_mp4=san_mp4)
     if "parquet_json" in cfg.export.formats:
         summary["parquet_json"] = export_parquet_and_json_sidecar(ir, out_dir)
     if "mcap" in cfg.export.formats:

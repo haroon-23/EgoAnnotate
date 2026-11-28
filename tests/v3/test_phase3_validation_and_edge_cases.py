@@ -188,6 +188,7 @@ def test_edge_case_occlusion_and_missing_vs_calibrated_intrinsics(tmp_path: Path
     assert q_occ.dimensions.occlusion_score == 0.0
 
 
+@pytest.mark.skipif(not Path("data/v3_certified_full_run/parquet_json/episode_ir.json").exists() or Path("data/v3_certified_full_run/parquet_json/episode_ir.json").stat().st_size == 0, reason="Requires populated 5400-frame GPU run")
 def test_edge_case_unimanual_vs_bimanual_on_real_5400_frame_ir() -> None:
     """Verify unimanual (left-only, right-only) vs bimanual coordination classification on real 5400-frame data."""
     ir_path = CERTIFIED_RUN_DIR / "parquet_json" / "episode_ir.json"
