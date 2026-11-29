@@ -19,7 +19,11 @@ from src.egoannotate.gate_artifacts import ACTION_30_NAMES, STATE_30_NAMES
 from src.egoannotate.privacy_v3 import export_sanitized_mp4
 from src.egoannotate.registry import REGISTRY
 from src.egoannotate.retargeting_v3 import EmbodimentTrajectory
-from src.egoannotate.robot_contracts import CANONICAL_DELTA_ACTION_NAMES
+from src.egoannotate.robot_contracts import (
+    CANONICAL_DELTA_ACTION_NAMES,
+    CHUNK_RELATIVE_SE3_ACTION_NAMES,
+    compute_chunk_relative_se3_actions,
+)
 from src.egoannotate.schemas import EpisodeIR
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
@@ -74,10 +78,13 @@ def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
         action[:-1] = state[1:] - state[:-1]
         action[-1] = action[-2]
 
+    chunk_rel_se3 = compute_chunk_relative_se3_actions(ir.frames, chunk_horizon=16)
+
     return {
         "observation.state": state,
         "action": action,
         "action.canonical_delta": canonical_delta,
+        "action.chunk_relative_se3": chunk_rel_se3,
         "observation.tactile": tactile,
         "observation.camera_pose_world": cam_pose,
         "observation.hand_valid": hand_valid,
@@ -169,6 +176,10 @@ def export_lerobot_v3(
         ),
         "action.canonical_delta": pa.array(
             arrays["action.canonical_delta"].tolist(),
+            type=pa.list_(pa.float32()),
+        ),
+        "action.chunk_relative_se3": pa.array(
+            arrays["action.chunk_relative_se3"].tolist(),
             type=pa.list_(pa.float32()),
         ),
         "observation.tactile": pa.array(
@@ -265,6 +276,14 @@ def export_lerobot_v3(
             "units": "m_rad_m_binary",
             "coordinate_frame": "world_z_up",
         },
+        "action.chunk_relative_se3": {
+            "dtype": "float32",
+            "shape": [18],
+            "names": list(CHUNK_RELATIVE_SE3_ACTION_NAMES),
+            "units": "meters_rot6d_chunk_relative",
+            "coordinate_frame": "chunk_start_wrist_se3",
+            "chunk_horizon_frames": 16,
+        },
         "observation.tactile": {
             "dtype": "float32",
             "shape": [18],
@@ -309,6 +328,7 @@ def export_lerobot_v3(
         "observation.state": _array_stats(arrays["observation.state"]),
         "action": _array_stats(arrays["action"]),
         "action.canonical_delta": _array_stats(arrays["action.canonical_delta"]),
+        "action.chunk_relative_se3": _array_stats(arrays["action.chunk_relative_se3"]),
         "observation.tactile": _array_stats(arrays["observation.tactile"]),
         "observation.camera_pose_world": _array_stats(arrays["observation.camera_pose_world"]),
     }
@@ -505,7 +525,7 @@ def export_rlds_oxe(
     return {"root": str(rlds_dir), "npz": str(npz_path), "steps": n}
 
 
-def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 36) -> np.ndarray | None:
+def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 24) -> np.ndarray | None:
     if not video_path.exists():
         return None
     cap = cv2.VideoCapture(str(video_path))
@@ -562,7 +582,7 @@ def export_canonical_hdf5(
         hf.attrs["task_goal"] = ir.language.task_goal
 
         if sanitized_mp4 is not None and len(ir.frames) > 0:
-            compact_rgb = _read_compact_video_array(sanitized_mp4, len(ir.frames), target_h=36)
+            compact_rgb = _read_compact_video_array(sanitized_mp4, len(ir.frames), target_h=24)
             if compact_rgb is not None:
                 g_obs = hf.create_group("obs")
                 chunk_t = min(300, max(1, len(compact_rgb)))
@@ -572,12 +592,14 @@ def export_canonical_hdf5(
                     chunks=(chunk_t, compact_rgb.shape[1], compact_rgb.shape[2], 3),
                     compression="gzip",
                     compression_opts=6,
+                    shuffle=True,
                 )
 
         g_world = hf.create_group("world")
         for key, arr in arrays.items():
             clean_key = key.replace(".", "_")
-            g_world.create_dataset(clean_key, data=arr, compression="gzip", compression_opts=4)
+            arr_out = arr.astype(np.float32) if (key != "timestamp" and arr.dtype == np.float64) else arr
+            g_world.create_dataset(clean_key, data=arr_out, compression="gzip", compression_opts=6, shuffle=True)
 
         g_ret = hf.create_group("retargeted")
         for emb_name, traj in retargeted.items():
@@ -585,13 +607,14 @@ def export_canonical_hdf5(
             ge.attrs["embodiment_class"] = traj.embodiment_class
             ge.attrs["joint_names_json"] = json.dumps(traj.joint_names)
             ge.attrs["metrics_json"] = json.dumps(traj.metrics)
-            ge.create_dataset("qpos", data=traj.qpos, compression="gzip", compression_opts=4)
-            ge.create_dataset("actions", data=traj.actions, compression="gzip", compression_opts=4)
+            ge.create_dataset("qpos", data=np.asarray(traj.qpos, dtype=np.float32), compression="gzip", compression_opts=6, shuffle=True)
+            ge.create_dataset("actions", data=np.asarray(traj.actions, dtype=np.float32), compression="gzip", compression_opts=6, shuffle=True)
             ge.create_dataset(
                 "fk_pos_error_mm",
-                data=traj.fk_pos_error_mm,
+                data=np.asarray(traj.fk_pos_error_mm, dtype=np.float32),
                 compression="gzip",
-                compression_opts=4,
+                compression_opts=6,
+                shuffle=True,
             )
 
     return {

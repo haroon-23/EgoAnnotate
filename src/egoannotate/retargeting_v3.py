@@ -372,6 +372,19 @@ def _build_arm_targets(
     for c in range(3):
         arr[:, c] = np.interp(t_idx, v_idx, arr[v_idx, c])
 
+    # Physics-aware spike clamp (<= 2.5 m/s per frame at 30 Hz = 0.085m) + gentle exponential filter
+    if len(arr) >= 3:
+        max_step_m = 0.085
+        filtered = arr.copy()
+        alpha_arm = 0.55
+        for i in range(1, len(filtered)):
+            delta = filtered[i] - filtered[i - 1]
+            dist = float(np.linalg.norm(delta))
+            if dist > max_step_m:
+                filtered[i] = filtered[i - 1] + delta * (max_step_m / dist)
+            filtered[i] = alpha_arm * filtered[i] + (1.0 - alpha_arm) * filtered[i - 1]
+        arr = filtered
+
     human_center = np.median(arr, axis=0)
     rel = (arr - human_center[None, :]) * float(workspace_scale)
     # Clamp radial excursion to 0.32m around robot workspace center so targets stay inside physical reach
@@ -385,6 +398,51 @@ def _build_arm_targets(
     return targets
 
 
+def _extract_anatomical_hand_dof(hand: Any, lower_rad: float, upper_rad: float) -> np.ndarray:
+    """Extract 22D anatomical joint angles (5x MCP/PIP/DIP flexion + 5x abduction + 2x thumb/wrist)
+    from 21 3D hand landmarks when available, falling back cleanly to 5D anatomical finger curls.
+    """
+    span = max(upper_rad - lower_rad, 1e-4)
+    curls = np.asarray(getattr(hand, "finger_curls_5d", [0.0] * 5), dtype=np.float64)
+    if curls.size < 5:
+        curls = np.zeros(5, dtype=np.float64)
+    lm3 = getattr(hand, "landmarks_3d_cam_m", None) or getattr(hand, "landmarks_3d_world_m", None)
+    if lm3 is not None and len(lm3) >= 21:
+        pts = np.asarray(lm3[:21], dtype=np.float64)
+        if np.all(np.isfinite(pts)) and float(np.linalg.norm(pts[9] - pts[0])) > 1e-4:
+            chains = ((0, 1, 2, 3, 4), (0, 5, 6, 7, 8), (0, 9, 10, 11, 12), (0, 13, 14, 15, 16), (0, 17, 18, 19, 20))
+            flex_mcp, flex_pip, flex_dip, abd = [], [], [], []
+            ref_axis = pts[10] - pts[9]
+            ref_u = ref_axis / max(float(np.linalg.norm(ref_axis)), 1e-6)
+
+            def _bend(a: np.ndarray, b: np.ndarray) -> float:
+                na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+                if na < 1e-6 or nb < 1e-6:
+                    return 0.0
+                return float(np.arccos(float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))))
+
+            for f_i, (i0, i1, i2, i3, i4) in enumerate(chains):
+                v01, v12, v23, v34 = pts[i1] - pts[i0], pts[i2] - pts[i1], pts[i3] - pts[i2], pts[i4] - pts[i3]
+                flex_mcp.append(_bend(v01, v12))
+                flex_pip.append(_bend(v12, v23))
+                flex_dip.append(_bend(v23, v34))
+                v12_u = v12 / max(float(np.linalg.norm(v12)), 1e-6)
+                spread = float(np.arccos(np.clip(np.dot(v12_u, ref_u), -1.0, 1.0))) * (0.35 if f_i != 2 else 0.0)
+                abd.append(spread)
+            thumb_opp = float(np.clip(float(np.linalg.norm(pts[4] - pts[8])) / max(float(np.linalg.norm(pts[9] - pts[0])), 1e-3), 0.0, 1.5))
+            palm_arch = float(np.clip(abs(curls[4] - curls[1]), 0.0, 1.0)) * 0.45
+            raw22 = np.array(flex_mcp + flex_pip + flex_dip + abd + [thumb_opp, palm_arch], dtype=np.float64)
+            return np.clip(raw22, lower_rad, upper_rad)
+
+    out22 = np.zeros(22, dtype=np.float64)
+    for j in range(22):
+        f_i = j % 5
+        tier = j // 5
+        scale = 1.0 if tier == 0 else (0.85 if tier == 1 else (0.70 if tier == 2 else 0.30))
+        out22[j] = lower_rad + curls[f_i] * span * scale
+    return np.clip(out22, lower_rad, upper_rad)
+
+
 def _map_dexterous_hand_joints(
     frames: list[FrameAnnotation],
     sides: list[str],
@@ -392,30 +450,40 @@ def _map_dexterous_hand_joints(
     lower_rad: float,
     upper_rad: float,
 ) -> tuple[list[str], np.ndarray]:
-    """Map 5D anatomical finger curls to arbitrary N-DoF dexterous hands (e.g. Allegro 16-DoF or G1 10-DoF)."""
+    """EgoScale-aligned dexterous hand retargeting (10-DoF G1, 16-DoF Allegro, 22-DoF Sharpa):
+    21-kpt anatomical joint extraction, dropout interpolation, exponential low-pass & velocity clamp.
+    """
     n = len(frames)
     names: list[str] = []
     cols: list[np.ndarray] = []
-    span = upper_rad - lower_rad
+    t_idx = np.arange(n, dtype=np.float64)
 
     for side in sides:
-        curls = np.array(
-            [
-                (f.left_hand if side == "left" else f.right_hand).finger_curls_5d
-                if (f.left_hand if side == "left" else f.right_hand).detected
-                else [0.0, 0.0, 0.0, 0.0, 0.0]
-                for f in frames
-            ],
-            dtype=np.float64,
-        )
+        valid_mask = np.array([(f.left_hand if side == "left" else f.right_hand).detected for f in frames], dtype=bool)
+        raw_mat = np.zeros((n, max(joints_per_hand, 1)), dtype=np.float64)
+        for i, f in enumerate(frames):
+            h = f.left_hand if side == "left" else f.right_hand
+            if h.detected:
+                dof22 = _extract_anatomical_hand_dof(h, lower_rad, upper_rad)
+                for j in range(joints_per_hand):
+                    raw_mat[i, j] = dof22[j % len(dof22)]
+
+        if n > 0 and np.any(valid_mask) and not np.all(valid_mask):
+            v_idx = np.where(valid_mask)[0]
+            for j in range(joints_per_hand):
+                raw_mat[:, j] = np.interp(t_idx, v_idx, raw_mat[v_idx, j])
+
+        if n >= 2:
+            alpha = 0.35
+            max_dq = 0.22
+            for i in range(1, n):
+                ema = alpha * raw_mat[i] + (1.0 - alpha) * raw_mat[i - 1]
+                step = np.clip(ema - raw_mat[i - 1], -max_dq, max_dq)
+                raw_mat[i] = np.clip(raw_mat[i - 1] + step, lower_rad, upper_rad)
+
         for j in range(joints_per_hand):
-            finger_idx = j % 5
-            joint_tier = j // 5
-            # Distal joints bend proportionally with proximal curl
-            scale = 1.0 if joint_tier == 0 else (0.85 if joint_tier == 1 else 0.70)
-            q_col = np.clip(lower_rad + curls[:, finger_idx] * span * scale, lower_rad, upper_rad)
             names.append(f"{side}_finger_j{j}")
-            cols.append(q_col.astype(np.float32))
+            cols.append(np.clip(raw_mat[:, j], lower_rad, upper_rad).astype(np.float32))
 
     mat = np.column_stack(cols).astype(np.float64) if cols else np.zeros((n, 0), dtype=np.float64)
     if n >= 7 and mat.shape[1] > 0:

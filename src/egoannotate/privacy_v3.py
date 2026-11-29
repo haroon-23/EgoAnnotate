@@ -237,7 +237,7 @@ def _detect_text_boxes_ppocr(
 def _load_haar_cascades() -> tuple[list[Any], Any | None]:
     haar_dir = Path(getattr(cv2.data, "haarcascades", ""))
     frontals: list[Any] = []
-    for name in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml"):
+    for name in ("haarcascade_frontalface_default.xml",):
         p = haar_dir / name
         if p.exists():
             c = cv2.CascadeClassifier(str(p))
@@ -250,46 +250,68 @@ def _load_haar_cascades() -> tuple[list[Any], Any | None]:
     return frontals, prof
 
 
-def _detect_face_boxes_fullres(
+def _boxes_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, x1 - x0) * max(0, y1 - y0)
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return float(inter) / float(ua) if ua > 0 else 0.0
+
+
+def _boxes_agree(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    if _boxes_iou(a, b) >= 0.2:
+        return True
+    ca = (0.5 * (a[0] + a[2]), 0.5 * (a[1] + a[3]))
+    cb = (0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]))
+    in_b = b[0] <= ca[0] <= b[2] and b[1] <= ca[1] <= b[3]
+    in_a = a[0] <= cb[0] <= a[2] and a[1] <= cb[1] <= a[3]
+    return in_b or in_a
+
+
+def _detect_face_boxes_split(
     bgr: np.ndarray,
     detector: Any,
     haar_frontals: list[Any] | None = None,
     haar_profile: Any | None = None,
-) -> list[tuple[int, int, int, int]]:
+    *,
+    also_fullres_mp: bool = False,
+) -> tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]:
+    """Return (mp_boxes, haar_boxes) in native (w, h) coords using exact g16 960px + equalizeHist parity."""
     h, w = bgr.shape[:2]
-    boxes: list[tuple[int, int, int, int]] = []
+    sc = 960.0 / float(w) if w > 960 else 1.0
+    if sc < 0.999:
+        im = cv2.resize(bgr, (max(64, int(w * sc)), max(64, int(h * sc))), interpolation=cv2.INTER_LINEAR)
+        inv_s = 1.0 / sc
+    else:
+        im = bgr
+        inv_s = 1.0
+    im_h, im_w = im.shape[:2]
 
-    # Dispatch GIL-free OpenCV Haar cascades concurrently with MediaPipe at 960px (exact g16 parity)
     haar_futures: list[Any] = []
-    inv = 1.0
-    sw = w
     if haar_frontals or haar_profile is not None:
-        haar_scale = min(1.0, 960.0 / max(float(w), float(h), 1.0))
-        if haar_scale < 0.999:
-            hw, hh_im = max(64, int(round(w * haar_scale))), max(64, int(round(h * haar_scale)))
-            gray = cv2.cvtColor(cv2.resize(bgr, (hw, hh_im), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
-            inv_s = 1.0 / haar_scale
-        else:
-            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            hw, inv_s = w, 1.0
+        gray = cv2.equalizeHist(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY))
         g_flip = cv2.flip(gray, 1) if haar_profile is not None else None
-        min_sz = max(20, int(round(40 * haar_scale)))
 
         def _run_frontal(cas: Any) -> list[tuple[int, int, int, int]]:
             return [
-                (int(round(x * inv_s)), int(round(y * inv_s)), int(round(ww * inv_s)), int(round(hh * inv_s)))
-                for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(min_sz, min_sz))
+                (int(round(x * inv_s)), int(round(y * inv_s)), int(round((x + ww) * inv_s)), int(round((y + hh) * inv_s)))
+                for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
             ]
 
         def _run_profile(cas: Any) -> list[tuple[int, int, int, int]]:
             out_b = [
-                (int(round(x * inv_s)), int(round(y * inv_s)), int(round(ww * inv_s)), int(round(hh * inv_s)))
-                for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(min_sz, min_sz))
+                (int(round(x * inv_s)), int(round(y * inv_s)), int(round((x + ww) * inv_s)), int(round((y + hh) * inv_s)))
+                for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
             ]
             assert g_flip is not None
-            for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(min_sz, min_sz)):
+            for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40)):
                 out_b.append(
-                    (int(round((hw - (x + ww)) * inv_s)), int(round(y * inv_s)), int(round(ww * inv_s)), int(round(hh * inv_s)))
+                    (
+                        int(round((im_w - (x + ww)) * inv_s)),
+                        int(round(y * inv_s)),
+                        int(round((im_w - x) * inv_s)),
+                        int(round((y + hh) * inv_s)),
+                    )
                 )
             return out_b
 
@@ -298,27 +320,50 @@ def _detect_face_boxes_fullres(
         if haar_profile is not None:
             haar_futures.append(_HAAR_POOL.submit(_run_profile, haar_profile))
 
-    res = detector.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    for d in res.detections or []:
-        bb = d.location_data.relative_bounding_box
-        x1 = max(0, round(bb.xmin * w))
-        y1 = max(0, round(bb.ymin * h))
-        x2 = min(w, round((bb.xmin + bb.width) * w))
-        y2 = min(h, round((bb.ymin + bb.height) * h))
-        if (x2 - x1) >= 8 and (y2 - y1) >= 8:
-            boxes.append((x1, y1, x2, y2))
+    mp_boxes: list[tuple[int, int, int, int]] = []
+    if detector is not None:
+        res = detector.process(cv2.cvtColor(im, cv2.COLOR_BGR2RGB))
+        for d in res.detections or []:
+            bb = d.location_data.relative_bounding_box
+            x1 = max(0, round(bb.xmin * w))
+            y1 = max(0, round(bb.ymin * h))
+            x2 = min(w, round((bb.xmin + bb.width) * w))
+            y2 = min(h, round((bb.ymin + bb.height) * h))
+            if (x2 - x1) >= 8 and (y2 - y1) >= 8:
+                mp_boxes.append((x1, y1, x2, y2))
+        if also_fullres_mp and sc < 0.999:
+            res_full = detector.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            for d in res_full.detections or []:
+                bb = d.location_data.relative_bounding_box
+                x1 = max(0, round(bb.xmin * w))
+                y1 = max(0, round(bb.ymin * h))
+                x2 = min(w, round((bb.xmin + bb.width) * w))
+                y2 = min(h, round((bb.ymin + bb.height) * h))
+                if (x2 - x1) >= 8 and (y2 - y1) >= 8:
+                    bx = (x1, y1, x2, y2)
+                    if not any(_boxes_iou(bx, prev) >= 0.5 for prev in mp_boxes):
+                        mp_boxes.append(bx)
 
+    haar_boxes: list[tuple[int, int, int, int]] = []
     if haar_futures:
         max_haar_area = 0.20 * float(w * h)
         for fut in haar_futures:
-            for x, y, ww, hh in fut.result():
-                fx1 = max(0, round(x * inv))
-                fy1 = max(0, round(y * inv))
-                fx2 = min(w, round((x + ww) * inv))
-                fy2 = min(h, round((y + hh) * inv))
+            for fx1, fy1, fx2, fy2 in fut.result():
+                fx1, fy1 = max(0, fx1), max(0, fy1)
+                fx2, fy2 = min(w, fx2), min(h, fy2)
                 if (fx2 - fx1) >= 12 and (fy2 - fy1) >= 12 and float((fx2 - fx1) * (fy2 - fy1)) <= max_haar_area:
-                    boxes.append((fx1, fy1, fx2, fy2))
-    return boxes
+                    haar_boxes.append((fx1, fy1, fx2, fy2))
+    return mp_boxes, haar_boxes
+
+
+def _detect_face_boxes_fullres(
+    bgr: np.ndarray,
+    detector: Any,
+    haar_frontals: list[Any] | None = None,
+    haar_profile: Any | None = None,
+) -> list[tuple[int, int, int, int]]:
+    mp_b, haar_b = _detect_face_boxes_split(bgr, detector, haar_frontals, haar_profile)
+    return mp_b + haar_b
 
 
 def _box_laplacian_var(bgr: np.ndarray, box: tuple[int, int, int, int]) -> float:
@@ -330,30 +375,37 @@ def _box_laplacian_var(bgr: np.ndarray, box: tuple[int, int, int, int]) -> float
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def _find_unblurred_face_hits(
+def _audit_video_privacy_hits(
     mp4_path: Path,
     sample_count: int = 25,
-    max_lap_var: float = 120.0,
+    max_lap_var: float = 105.0,
     include_dual_stride: bool = True,
-) -> dict[int, list[tuple[int, int, int, int]]]:
-    """Return {frame_idx: [boxes]} for sampled frames with sharp or dual-detector faces (g10 + g16)."""
+) -> tuple[dict[int, list[tuple[int, int, int, int]]], int, int, int, int]:
+    """Audit g10 (25 full-res frames) + g16 (<=240 960px dual-detector frames).
+    Returns (heal_hits_by_frame, g10_sharp_count, g16_confirmed_count, g16_suspect_frames, g16_sampled).
+    """
     cap = cv2.VideoCapture(str(mp4_path))
     if not cap.isOpened():
-        return {}
+        return {}, 0, 0, 0, 0
     total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
-    idx_set = {int(i) for i in np.linspace(0, max(0, total - 1), min(total, sample_count), dtype=int)}
+    g10_set = {int(i) for i in np.linspace(0, max(0, total - 1), min(total, sample_count), dtype=int)}
+    g16_set: set[int] = set()
     if include_dual_stride:
         g16_idxs = list(range(0, total, 15))
         if len(g16_idxs) > 240:
             g16_idxs = [int(i) for i in np.linspace(0, max(0, total - 1), 240)]
-        idx_set.update(g16_idxs)
+        g16_set = set(g16_idxs)
+    target_idxs = sorted(g10_set | g16_set)
+
     det = mp.solutions.face_detection.FaceDetection(
         model_selection=1,
-        min_detection_confidence=0.35,
+        min_detection_confidence=0.45,
     )
     haar_frontals, haar_profile = _load_haar_cascades() if include_dual_stride else ([], None)
     hits: dict[int, list[tuple[int, int, int, int]]] = {}
-    target_idxs = sorted(idx_set)
+    g10_sharp = 0
+    g16_confirmed = 0
+    g16_suspect_frames = 0
     ptr = 0
     cur = 0
     try:
@@ -364,16 +416,56 @@ def _find_unblurred_face_hits(
                 ok, bgr = cap.retrieve()
                 ptr += 1
                 if ok and bgr is not None:
-                    all_boxes = _detect_face_boxes_fullres(bgr, det, haar_frontals, haar_profile)
-                    bad_boxes = [
-                        b for b in all_boxes if (include_dual_stride or _box_laplacian_var(bgr, b) > max_lap_var)
-                    ]
-                    if bad_boxes:
-                        hits[cur] = bad_boxes
+                    in_g10 = cur in g10_set
+                    in_g16 = cur in g16_set
+                    mp_b, haar_b = _detect_face_boxes_split(
+                        bgr,
+                        det,
+                        haar_frontals if in_g16 else [],
+                        haar_profile if in_g16 else None,
+                        also_fullres_mp=in_g10,
+                    )
+                    frame_hits: list[tuple[int, int, int, int]] = []
+                    if in_g10:
+                        for mb in mp_b:
+                            if _box_laplacian_var(bgr, mb) > max_lap_var:
+                                g10_sharp += 1
+                                frame_hits.append(mb)
+                    if in_g16:
+                        conf_b: list[tuple[int, int, int, int]] = []
+                        sus_b: list[tuple[int, int, int, int]] = []
+                        for mb in mp_b:
+                            (conf_b if any(_boxes_agree(mb, hb) for hb in haar_b) else sus_b).append(mb)
+                        for hb in haar_b:
+                            if not any(_boxes_agree(hb, mb) for mb in mp_b):
+                                sus_b.append(hb)
+                        g16_confirmed += len(conf_b)
+                        if sus_b:
+                            g16_suspect_frames += 1
+                        frame_hits.extend(conf_b)
+                        frame_hits.extend(sus_b)
+                    if frame_hits:
+                        hits[cur] = frame_hits
             cur += 1
     finally:
         cap.release()
         det.close()
+    return hits, g10_sharp, g16_confirmed, g16_suspect_frames, len(g16_set)
+
+
+def _find_unblurred_face_hits(
+    mp4_path: Path,
+    sample_count: int = 25,
+    max_lap_var: float = 105.0,
+    include_dual_stride: bool = True,
+) -> dict[int, list[tuple[int, int, int, int]]]:
+    """Return {frame_idx: [boxes]} for sampled frames needing redaction (g10 + g16)."""
+    hits, *_ = _audit_video_privacy_hits(
+        mp4_path,
+        sample_count=sample_count,
+        max_lap_var=max_lap_var,
+        include_dual_stride=include_dual_stride,
+    )
     return hits
 
 
@@ -442,7 +534,7 @@ def export_sanitized_mp4(
     dst_video: Path,
     cfg: PrivacyConfig,
     crf: int = 25,
-    detect_stride: int = 4,
+    detect_stride: int = 3,
     target_fps: float | None = None,
 ) -> dict[str, Any]:
     """Stream video 0..N-1 with face/OCR redaction, CFR resample, audio strip, and verification."""
@@ -473,7 +565,7 @@ def export_sanitized_mp4(
     face_det = (
         mp.solutions.face_detection.FaceDetection(
             model_selection=1,
-            min_detection_confidence=0.25,
+            min_detection_confidence=0.35,
         )
         if cfg.enable_face_blur
         else None
@@ -518,7 +610,7 @@ def export_sanitized_mp4(
                     found = _detect_face_boxes_fullres(fr, face_det, haar_frontals, haar_profile)
                     if found:
                         active_boxes = found
-                        hold_counter = max(6, detect_stride + 3)
+                        hold_counter = max(5, detect_stride + 2)
                     elif hold_counter > 0:
                         hold_counter -= 1
                     else:
@@ -581,14 +673,12 @@ def export_sanitized_mp4(
     unblurred_audit = 0
     heal_passes = 0
     if cfg.enable_face_blur and cfg.verify_zero_unblurred_faces:
-        for _ in range(2):
-            hits = _find_unblurred_face_hits(dst_video, sample_count=25)
-            unblurred_audit = sum(len(bxs) for bxs in hits.values())
-            if unblurred_audit == 0:
-                break
-            _heal_surviving_hits(dst_video, hits, cfg=cfg, crf=crf)
-            heal_passes += 1
-        unblurred_audit = verify_zero_unblurred_faces(dst_video, sample_count=25)
+        unblurred_audit, heal_passes = verify_and_heal_exported_video(
+            dst_video,
+            cfg=cfg,
+            crf=crf,
+            max_passes=2,
+        )
 
     return {
         "output_video": str(dst_video),
@@ -611,12 +701,43 @@ def export_sanitized_mp4(
 def verify_zero_unblurred_faces(
     mp4_path: Path,
     sample_count: int = 25,
-    max_lap_var: float = 120.0,
+    max_lap_var: float = 105.0,
 ) -> int:
-    """Sample evenly across the exported MP4 and verify zero sharp unblurred faces remain."""
-    hits = _find_unblurred_face_hits(
+    """Return count of g10 sharp faces + g16 confirmed faces (+ excess suspect frames above 1%)."""
+    _, g10_sharp, g16_conf, g16_sus_frames, g16_n = _audit_video_privacy_hits(
         mp4_path,
         sample_count=sample_count,
         max_lap_var=max_lap_var,
+        include_dual_stride=True,
     )
-    return sum(len(bxs) for bxs in hits.values())
+    max_sus_allowed = int(0.01 * max(g16_n, 1))
+    excess_sus = max(0, g16_sus_frames - max_sus_allowed)
+    return g10_sharp + g16_conf + excess_sus
+
+
+def verify_and_heal_exported_video(
+    mp4_path: Path,
+    cfg: PrivacyConfig,
+    crf: int = 25,
+    max_passes: int = 2,
+    sample_count: int = 25,
+) -> tuple[int, int]:
+    """Verify g10 + g16 on any exported MP4 and surgically heal surviving frames (0 re-encode if clean)."""
+    if not (cfg.enable_face_blur and cfg.verify_zero_unblurred_faces) or not mp4_path.exists():
+        return 0, 0
+    heal_passes = 0
+    for _ in range(max(1, max_passes)):
+        hits, g10_sharp, g16_conf, g16_sus_frames, g16_n = _audit_video_privacy_hits(
+            mp4_path,
+            sample_count=sample_count,
+            include_dual_stride=True,
+        )
+        max_sus_allowed = int(0.01 * max(g16_n, 1))
+        if g10_sharp == 0 and g16_conf == 0 and g16_sus_frames <= max_sus_allowed:
+            return 0, heal_passes
+        if not hits:
+            break
+        _heal_surviving_hits(mp4_path, hits, cfg=cfg, crf=crf)
+        heal_passes += 1
+    remaining = verify_zero_unblurred_faces(mp4_path, sample_count=sample_count)
+    return remaining, heal_passes

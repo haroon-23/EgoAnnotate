@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 
 from src.egoannotate.config import PipelineConfig
-from src.egoannotate.privacy_v3 import probe_nvenc_available
+from src.egoannotate.privacy_v3 import probe_nvenc_available, verify_and_heal_exported_video
 from src.egoannotate.schemas import EpisodeIR, FrameAnnotation, HandState
 
 DEFAULT_GATE_ROBOTS: tuple[str, ...] = (
@@ -407,9 +407,13 @@ def _smooth_array_1d(arr: np.ndarray, window: int = 7) -> np.ndarray:
 
 
 def _build_robot_specs(repo_root: Path) -> list[dict[str, Any]]:
-    import pybullet_data
+    vendored_panda = repo_root / "urdfs" / "franka_panda_pybullet.urdf"
+    if vendored_panda.exists():
+        panda_urdf = "urdfs/franka_panda_pybullet.urdf"
+    else:
+        import pybullet_data
 
-    panda_urdf = str(Path(pybullet_data.getDataPath()) / "franka_panda" / "panda.urdf")
+        panda_urdf = str(Path(pybullet_data.getDataPath()) / "franka_panda" / "panda.urdf")
     return [
         {
             "name": "franka_panda",
@@ -1168,6 +1172,7 @@ def _render_distinct_deliverables(
     prepared: PreparedGateArtifacts,
     sanitized_mp4: Path,
     out_dir: Path,
+    privacy_cfg: Any | None = None,
 ) -> dict[str, str]:
     """Render overlay_annotated.mp4, side_by_side.mp4, and multi_embodiment_proof.mp4 from sanitized video."""
     cap = cv2.VideoCapture(str(sanitized_mp4))
@@ -1224,8 +1229,8 @@ def _render_distinct_deliverables(
 
             # 1. overlay_annotated.mp4 (drawn skeletons + HUD + caption bar on sanitized ego frame)
             ov = raw_bgr[:ov_h, :ov_w].copy()
-            cv2.rectangle(ov, (0, 0), (ov_w, 56), (18, 22, 28), -1)
-            cv2.rectangle(ov, (0, ov_h - 52), (ov_w, ov_h), (18, 22, 28), -1)
+            cv2.rectangle(ov, (0, 0), (ov_w, 56), (68, 74, 82), -1)
+            cv2.rectangle(ov, (0, ov_h - 52), (ov_w, ov_h), (68, 74, 82), -1)
             cv2.putText(
                 ov,
                 f"EgoAnnotate v4 | {ir.episode_id} | f={fi:05d}/{n_frames} | t={fi/fps:.2f}s",
@@ -1266,7 +1271,7 @@ def _render_distinct_deliverables(
             p_ov.write(ov.tobytes())
 
             # 2. side_by_side.mp4 (left: sanitized ego; right: live kinematic trajectory + tactile telemetry)
-            sbs = np.full((sbs_h, sbs_w, 3), 22, dtype=np.uint8)
+            sbs = np.full((sbs_h, sbs_w, 3), 72, dtype=np.uint8)
             sbs[:, :sbs_half_w] = cv2.resize(raw_bgr, (sbs_half_w, sbs_h), interpolation=cv2.INTER_AREA)
             cv2.line(sbs, (sbs_half_w, 0), (sbs_half_w, sbs_h), (90, 110, 130), 2)
             px0 = sbs_half_w + 24
@@ -1314,7 +1319,7 @@ def _render_distinct_deliverables(
             p_sbs.write(sbs.tobytes())
 
             # 3. multi_embodiment_proof.mp4 (2x2 live 4-robot joint & kinematic proof dashboard)
-            me = np.full((me_h, me_w, 3), 16, dtype=np.uint8)
+            me = np.full((me_h, me_w, 3), 68, dtype=np.uint8)
             cv2.line(me, (me_w // 2, 0), (me_w // 2, me_h), (70, 82, 98), 2)
             cv2.line(me, (0, me_h // 2), (me_w, me_h // 2), (70, 82, 98), 2)
             for q_idx, rb in enumerate(robot_names):
@@ -1365,6 +1370,10 @@ def _render_distinct_deliverables(
             if rc != 0:
                 raise RuntimeError(f"Deliverable video ffmpeg encode failed with exit code {rc}")
 
+    if privacy_cfg is not None:
+        for d_vid in (ov_path, sbs_path, me_path):
+            verify_and_heal_exported_video(d_vid, cfg=privacy_cfg, crf=25, max_passes=1)
+
     return {
         "overlay_annotated": str(ov_path),
         "side_by_side": str(sbs_path),
@@ -1387,7 +1396,7 @@ def finalize_gate_reports_and_deliverables(
     sanitized_mp4 = Path(lerobot_summary["video"])
 
     # 1. Render distinct deliverable videos from the sanitized training MP4
-    deliverables = _render_distinct_deliverables(ir, prepared, sanitized_mp4, out_dir)
+    deliverables = _render_distinct_deliverables(ir, prepared, sanitized_mp4, out_dir, privacy_cfg=cfg.privacy)
 
     # 2. Validate and copy real DPDP consent manifest into episode dir
     consent_doc, _ = load_and_validate_consent(consent_manifest_path, root)

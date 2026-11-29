@@ -48,6 +48,99 @@ def _delta_rot_rpy(q_prev: list[float], q_next: list[float]) -> np.ndarray:
     return rel.as_euler("xyz", degrees=False).astype(np.float32)
 
 
+
+CHUNK_RELATIVE_SE3_ACTION_NAMES = [
+    "left_rel_x_m",
+    "left_rel_y_m",
+    "left_rel_z_m",
+    "left_rel_rot6d_0",
+    "left_rel_rot6d_1",
+    "left_rel_rot6d_2",
+    "left_rel_rot6d_3",
+    "left_rel_rot6d_4",
+    "left_rel_rot6d_5",
+    "right_rel_x_m",
+    "right_rel_y_m",
+    "right_rel_z_m",
+    "right_rel_rot6d_0",
+    "right_rel_rot6d_1",
+    "right_rel_rot6d_2",
+    "right_rel_rot6d_3",
+    "right_rel_rot6d_4",
+    "right_rel_rot6d_5",
+]
+
+
+def _hand_rot_matrix(hand: Any) -> np.ndarray:
+    q = np.asarray(getattr(hand, "wrist_quat_xyzw_world", [0.0, 0.0, 0.0, 1.0]), dtype=np.float64)
+    if q.size == 4:
+        nq = float(np.linalg.norm(q))
+        if nq > 1e-6:
+            return Rotation.from_quat(q / nq).as_matrix()
+    r6 = np.asarray(getattr(hand, "wrist_rot6d_world", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]), dtype=np.float64)
+    if r6.size == 6:
+        c1 = r6[:3]
+        n1 = float(np.linalg.norm(c1))
+        if n1 > 1e-6:
+            c1 = c1 / n1
+            c2 = r6[3:6] - np.dot(c1, r6[3:6]) * c1
+            n2 = float(np.linalg.norm(c2))
+            if n2 > 1e-6:
+                c2 = c2 / n2
+                c3 = np.cross(c1, c2)
+                return np.column_stack([c1, c2, c3])
+    return np.eye(3, dtype=np.float64)
+
+
+def compute_chunk_relative_se3_actions(
+    frames: list[FrameAnnotation],
+    chunk_horizon: int = 16,
+) -> np.ndarray:
+    """Compute EgoScale drift-invariant chunk-relative wrist SE(3) actions (N, 18):
+    Delta W_t = (W_{t0}^w)^{-1} W_t^w -> [tx, ty, tz, r6d(0..5)] for left & right hands.
+    """
+    n = len(frames)
+    out = np.zeros((n, 18), dtype=np.float32)
+    if n == 0:
+        return out
+    h_len = max(1, int(chunk_horizon))
+    ident_r6 = np.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+
+    for offset, side in ((0, "left"), (9, "right")):
+        for c0 in range(0, n, h_len):
+            c1 = min(n, c0 + h_len)
+            anchor_idx = None
+            for idx in range(c0, c1):
+                h_cand = frames[idx].left_hand if side == "left" else frames[idx].right_hand
+                if h_cand.detected:
+                    anchor_idx = idx
+                    break
+            if anchor_idx is None:
+                out[c0:c1, offset + 3 : offset + 9] = ident_r6
+                continue
+            h0 = frames[anchor_idx].left_hand if side == "left" else frames[anchor_idx].right_hand
+            p0 = np.asarray(h0.wrist_pos_world_m, dtype=np.float64)
+            r0 = _hand_rot_matrix(h0)
+            r0_t = r0.T
+            last_row = np.concatenate([np.zeros(3, dtype=np.float32), ident_r6])
+            for idx in range(c0, c1):
+                ht = frames[idx].left_hand if side == "left" else frames[idx].right_hand
+                if not ht.detected:
+                    out[idx, offset : offset + 9] = last_row
+                    continue
+                pt = np.asarray(ht.wrist_pos_world_m, dtype=np.float64)
+                rt = _hand_rot_matrix(ht)
+                rel_p = r0_t @ (pt - p0)
+                rel_r = r0_t @ rt
+                rel_r6 = np.concatenate([rel_r[:, 0], rel_r[:, 1]])
+                row = np.concatenate([rel_p, rel_r6]).astype(np.float32)
+                if not np.all(np.isfinite(row)):
+                    row = last_row
+                out[idx, offset : offset + 9] = row
+                last_row = row
+    return out
+
+
 def populate_canonical_delta_actions(frames: list[FrameAnnotation]) -> dict[str, np.ndarray]:
     """Populate 16D embodiment-agnostic bimanual delta actions & proprio_valid masks on all frames."""
     n = len(frames)

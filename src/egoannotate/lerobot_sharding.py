@@ -93,6 +93,7 @@ def pack_sharded_lerobot_v3(
         "observation.state": [],
         "action": [],
         "action.canonical_delta": [],
+        "action.chunk_relative_se3": [],
         "observation.tactile": [],
         "observation.camera_pose_world": [],
     }
