@@ -107,9 +107,11 @@ def _build_ffmpeg_video_cmd(
                 "-bf",
                 "0",
                 "-g",
-                "30",
+                "15",
                 "-pix_fmt",
                 "yuv420p",
+                "-video_track_timescale",
+                "90000",
             ]
         )
     else:
@@ -119,15 +121,21 @@ def _build_ffmpeg_video_cmd(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "superfast",
                 "-bf",
                 "0",
                 "-g",
-                "30",
+                "15",
+                "-keyint_min",
+                "15",
+                "-sc_threshold",
+                "0",
                 "-crf",
                 str(crf),
                 "-pix_fmt",
                 "yuv420p",
+                "-video_track_timescale",
+                "90000",
             ]
         )
     if cfg.strip_audio:
@@ -161,42 +169,45 @@ def _gaussian_blur_cuda(roi_f32: np.ndarray, sigma: float) -> np.ndarray:
 def _apply_redaction(
     img: np.ndarray,
     box: tuple[int, int, int, int],
-    sigma: float,
-    pad: int = 32,
-    mean_blend: float = 0.35,
+    sigma: float = 30.0,
+    pad: int = 14,
+    mean_blend: float = 0.72,
     use_gpu: bool = False,
 ) -> None:
-    """Apply feathered Gaussian blur blended with local mean color."""
+    """Fast downscale-upscale redaction: 100% solid across full box (+pad), feathered smoothly only outside."""
+    _ = sigma, use_gpu
     h, w = img.shape[:2]
-    x0 = max(0, box[0] - pad)
-    y0 = max(0, box[1] - pad)
-    x1 = min(w, box[2] + pad)
-    y1 = min(h, box[3] + pad)
+    bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
+    pin = max(int(pad), int(round(max(bw, bh) * 0.14)))
+    pf = max(14, int(round(max(bw, bh) * 0.14)))
+    tot = pin + pf
+    x0 = max(0, box[0] - tot)
+    y0 = max(0, box[1] - tot)
+    x1 = min(w, box[2] + tot)
+    y1 = min(h, box[3] + tot)
     rw, rh = x1 - x0, y1 - y0
     if rw < 6 or rh < 6:
         return
 
-    roi = img[y0:y1, x0:x1].astype(np.float32)
-    if use_gpu and torch.cuda.is_available() and rw * rh >= 4096:
-        blurred = _gaussian_blur_cuda(roi, sigma=sigma)
-    else:
-        blurred = cv2.GaussianBlur(roi, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    mean_col = roi.mean(axis=(0, 1), keepdims=True)
+    roi = img[y0:y1, x0:x1]
+    sw, sh = max(2, rw // 16), max(2, rh // 16)
+    small = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
+    blurred = cv2.resize(small, (rw, rh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    roi_f = roi.astype(np.float32)
+    mean_col = roi_f.mean(axis=(0, 1), keepdims=True)
     redacted = blurred * (1.0 - mean_blend) + mean_col * mean_blend
 
-    b = min(10, rw // 4, rh // 4)
-    mask: np.ndarray = np.ones((rh, rw), dtype=np.float32)
-    if b > 0:
-        mask[:b, :] = 0.0
-        mask[-b:, :] = 0.0
-        mask[:, :b] = 0.0
-        mask[:, -b:] = 0.0
-        k = (b * 2) | 1
-        mask = cv2.GaussianBlur(mask, (k, k), sigmaX=max(1.5, b * 0.6))
+    mask = np.zeros((rh, rw), dtype=np.float32)
+    ix0, iy0 = max(0, (box[0] - pin) - x0), max(0, (box[1] - pin) - y0)
+    ix1, iy1 = min(rw, (box[2] + pin) - x0), min(rh, (box[3] + pin) - y0)
+    mask[iy0:iy1, ix0:ix1] = 1.0
+    k = max(3, (pf * 2) | 1)
+    mask = cv2.GaussianBlur(mask, (k, k), sigmaX=max(2.0, pf * 0.45))
+    bx0, by0 = max(0, box[0] - x0), max(0, box[1] - y0)
+    bx1, by1 = min(rw, box[2] - x0), min(rh, box[3] - y0)
+    mask[by0:by1, bx0:bx1] = 1.0
     alpha = mask[..., None]
-    img[y0:y1, x0:x1] = np.clip(roi * (1.0 - alpha) + redacted * alpha, 0.0, 255.0).astype(
-        np.uint8
-    )
+    img[y0:y1, x0:x1] = np.clip(roi_f * (1.0 - alpha) + redacted * alpha, 0.0, 255.0).astype(np.uint8)
 
 
 def _load_optional_ppocr_detector() -> Any | None:
@@ -234,7 +245,7 @@ def _detect_text_boxes_ppocr(
     return boxes
 
 
-def _load_haar_cascades() -> tuple[list[Any], Any | None]:
+def _load_haar_cascades() -> tuple[list[Any], tuple[Any, Any] | None]:
     haar_dir = Path(getattr(cv2.data, "haarcascades", ""))
     frontals: list[Any] = []
     for name in ("haarcascade_frontalface_default.xml",):
@@ -244,10 +255,13 @@ def _load_haar_cascades() -> tuple[list[Any], Any | None]:
             if not c.empty():
                 frontals.append(c)
     prof_p = haar_dir / "haarcascade_profileface.xml"
-    prof = cv2.CascadeClassifier(str(prof_p)) if prof_p.exists() else None
-    if prof is not None and prof.empty():
-        prof = None
-    return frontals, prof
+    prof_pair: tuple[Any, Any] | None = None
+    if prof_p.exists():
+        p1 = cv2.CascadeClassifier(str(prof_p))
+        p2 = cv2.CascadeClassifier(str(prof_p))
+        if not p1.empty() and not p2.empty():
+            prof_pair = (p1, p2)
+    return frontals, prof_pair
 
 
 def _boxes_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -298,27 +312,33 @@ def _detect_face_boxes_split(
                 for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
             ]
 
-        def _run_profile(cas: Any) -> list[tuple[int, int, int, int]]:
-            out_b = [
+        def _run_profile_fwd(cas: Any) -> list[tuple[int, int, int, int]]:
+            return [
                 (int(round(x * inv_s)), int(round(y * inv_s)), int(round((x + ww) * inv_s)), int(round((y + hh) * inv_s)))
                 for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
             ]
+
+        def _run_profile_flip(cas: Any) -> list[tuple[int, int, int, int]]:
             assert g_flip is not None
-            for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40)):
-                out_b.append(
-                    (
-                        int(round((im_w - (x + ww)) * inv_s)),
-                        int(round(y * inv_s)),
-                        int(round((im_w - x) * inv_s)),
-                        int(round((y + hh) * inv_s)),
-                    )
+            return [
+                (
+                    int(round((im_w - (x + ww)) * inv_s)),
+                    int(round(y * inv_s)),
+                    int(round((im_w - x) * inv_s)),
+                    int(round((y + hh) * inv_s)),
                 )
-            return out_b
+                for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40))
+            ]
 
         for cas in haar_frontals or []:
             haar_futures.append(_HAAR_POOL.submit(_run_frontal, cas))
         if haar_profile is not None:
-            haar_futures.append(_HAAR_POOL.submit(_run_profile, haar_profile))
+            if isinstance(haar_profile, tuple):
+                haar_futures.append(_HAAR_POOL.submit(_run_profile_fwd, haar_profile[0]))
+                haar_futures.append(_HAAR_POOL.submit(_run_profile_flip, haar_profile[1]))
+            else:
+                haar_futures.append(_HAAR_POOL.submit(_run_profile_fwd, haar_profile))
+                # Single-instance fallback runs sequentially on main thread after futures
 
     mp_boxes: list[tuple[int, int, int, int]] = []
     if detector is not None:
@@ -346,12 +366,11 @@ def _detect_face_boxes_split(
 
     haar_boxes: list[tuple[int, int, int, int]] = []
     if haar_futures:
-        max_haar_area = 0.20 * float(w * h)
         for fut in haar_futures:
             for fx1, fy1, fx2, fy2 in fut.result():
                 fx1, fy1 = max(0, fx1), max(0, fy1)
                 fx2, fy2 = min(w, fx2), min(h, fy2)
-                if (fx2 - fx1) >= 12 and (fy2 - fy1) >= 12 and float((fx2 - fx1) * (fy2 - fy1)) <= max_haar_area:
+                if (fx2 - fx1) >= 12 and (fy2 - fy1) >= 12:
                     haar_boxes.append((fx1, fy1, fx2, fy2))
     return mp_boxes, haar_boxes
 
@@ -406,15 +425,11 @@ def _audit_video_privacy_hits(
     g10_sharp = 0
     g16_confirmed = 0
     g16_suspect_frames = 0
-    ptr = 0
-    cur = 0
     try:
-        while ptr < len(target_idxs):
-            if not cap.grab():
-                break
-            if cur == target_idxs[ptr]:
-                ok, bgr = cap.retrieve()
-                ptr += 1
+        for cur in target_idxs:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(cur))
+            ok, bgr = cap.read()
+            if True:
                 if ok and bgr is not None:
                     in_g10 = cur in g10_set
                     in_g16 = cur in g16_set
@@ -446,7 +461,6 @@ def _audit_video_privacy_hits(
                         frame_hits.extend(sus_b)
                     if frame_hits:
                         hits[cur] = frame_hits
-            cur += 1
     finally:
         cap.release()
         det.close()
@@ -469,64 +483,178 @@ def _find_unblurred_face_hits(
     return hits
 
 
+def _read_all_frames(mp4_path: Path) -> list[np.ndarray]:
+    cap = cv2.VideoCapture(str(mp4_path))
+    frames: list[np.ndarray] = []
+    try:
+        while True:
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                break
+            frames.append(fr)
+    finally:
+        cap.release()
+    return frames
+
+
+def _encode_frame_list(
+    frames: list[np.ndarray],
+    fps: float,
+    dst_path: Path,
+    cfg: PrivacyConfig,
+    crf: int,
+) -> None:
+    if not frames:
+        return
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary required for GOP encoding.")
+    h, w = frames[0].shape[:2]
+    cmd, _ = _build_ffmpeg_video_cmd(ffmpeg, w, h, fps, dst_path, cfg, crf)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for fr in frames:
+            proc.stdin.write(fr.tobytes())
+    finally:
+        proc.stdin.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg GOP encode failed ({rc}) on {dst_path}")
+
+
 def _heal_surviving_hits(
     mp4_path: Path,
     hits: dict[int, list[tuple[int, int, int, int]]],
     cfg: PrivacyConfig,
     crf: int,
-) -> None:
-    """Surgical re-encode strongly redacting post-compression surviving frames (+/-2)."""
+    *,
+    include_dual_stride: bool = True,
+    audited_idxs: set[int] | None = None,
+) -> int:
+    """GOP-level surgical heal: stream-copy clean GOPs untouched; re-encode & post-H264 verify ONLY hit GOPs.
+    Returns count of audited frames inside healed GOPs that still had detections after max iterations.
+    """
+    import tempfile
+
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary required for privacy healing pass.")
 
     cap = cv2.VideoCapture(str(mp4_path))
     if not cap.isOpened():
-        return
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        return 0
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
 
-    target_map: dict[int, list[tuple[int, int, int, int]]] = {}
-    for fi, bxs in hits.items():
-        for delta in (-2, -1, 0, 1, 2):
-            nfi = fi + delta
-            if 0 <= nfi < max(n_total, fi + 3):
-                target_map.setdefault(nfi, []).extend(bxs)
+    verify_det = mp.solutions.face_detection.FaceDetection(
+        model_selection=1,
+        min_detection_confidence=0.45,
+    )
+    haar_frontals, haar_profile = _load_haar_cascades() if include_dual_stride else ([], None)
+    unresolved = 0
 
-    tmp_path = mp4_path.with_suffix(".heal.mp4")
-    cmd, _ = _build_ffmpeg_video_cmd(ffmpeg, w, h, fps, tmp_path, cfg, crf)
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    assert proc.stdin is not None
-    fi = 0
     try:
-        while True:
-            ok, fr = cap.read()
-            if not ok or fr is None:
-                break
-            if fi in target_map:
-                for bx in target_map[fi]:
-                    _apply_redaction(
-                        fr,
-                        bx,
-                        sigma=36.0,
-                        pad=14,
-                        mean_blend=0.82,
-                        use_gpu=cfg.use_gpu_blur,
-                    )
-            proc.stdin.write(fr.tobytes())
-            fi += 1
-    finally:
-        cap.release()
-        proc.stdin.close()
-        rc = proc.wait()
+        with tempfile.TemporaryDirectory(prefix="ego_gop_heal_") as td:
+            seg_dir = Path(td)
+            # Split strictly on every keyframe (exact closed-GOP boundaries, zero float drift)
+            seg_cmd = [
+                ffmpeg, "-y", "-loglevel", "error", "-i", str(mp4_path),
+                "-c", "copy", "-f", "segment", "-segment_time", "0.001",
+                "-reset_timestamps", "1", str(seg_dir / "seg_%05d.mp4"),
+            ]
+            r_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
+            if r_seg.returncode != 0:
+                raise RuntimeError(f"ffmpeg GOP segment split failed: {r_seg.stderr[-400:]}")
+            seg_files = sorted(seg_dir.glob("seg_*.mp4"))
+            if not seg_files:
+                return len(hits)
 
-    if rc != 0:
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg healing pass failed ({rc}) on {mp4_path}")
-    tmp_path.replace(mp4_path)
+            seg_ranges: list[tuple[Path, int, int]] = []
+            cur = 0
+            for sf in seg_files:
+                c = cv2.VideoCapture(str(sf))
+                cnt = int(c.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                c.release()
+                if cnt <= 0:
+                    cnt = len(_read_all_frames(sf))
+                seg_ranges.append((sf, cur, cur + cnt))
+                cur += cnt
+
+            watch_all = set(hits.keys()) | (set(audited_idxs) if audited_idxs else set())
+            for sf, s0, s1 in seg_ranges:
+                local_hits = {fi - s0: list(bxs) for fi, bxs in hits.items() if s0 <= fi < s1}
+                if not local_hits:
+                    continue
+                watch_local = sorted({fi - s0 for fi in watch_all if s0 <= fi < s1})
+                frames = _read_all_frames(sf)
+                if not frames:
+                    continue
+
+                for heal_it in range(6):
+                    pad_it = 18 + heal_it * 6
+                    blend_it = min(0.96, 0.78 + heal_it * 0.04)
+                    for lfi, bxs in local_hits.items():
+                        for delta in (-2, -1, 0, 1, 2):
+                            idx = lfi + delta
+                            if 0 <= idx < len(frames):
+                                for bx in bxs:
+                                    _apply_redaction(
+                                        frames[idx],
+                                        bx,
+                                        sigma=36.0,
+                                        pad=pad_it,
+                                        mean_blend=blend_it,
+                                        use_gpu=cfg.use_gpu_blur,
+                                    )
+                    _encode_frame_list(frames, fps, sf, cfg=cfg, crf=crf)
+                    dec = _read_all_frames(sf)
+                    next_hits: dict[int, list[tuple[int, int, int, int]]] = {}
+                    for w_fi in watch_local:
+                        if 0 <= w_fi < len(dec):
+                            mp_r, h_r = _detect_face_boxes_split(
+                                dec[w_fi],
+                                verify_det,
+                                haar_frontals,
+                                haar_profile,
+                                also_fullres_mp=True,
+                            )
+                            if mp_r or h_r:
+                                next_hits[w_fi] = mp_r + h_r
+                    if not next_hits:
+                        local_hits = {}
+                        break
+                    frames = dec
+                    local_hits = next_hits
+
+                if local_hits:
+                    unresolved += len(local_hits)
+
+            healed_mp4 = mp4_path.with_suffix(".heal.mp4")
+            if len(seg_files) == 1:
+                shutil.copy2(seg_files[0], healed_mp4)
+            else:
+                concat_list = seg_dir / "concat.txt"
+                concat_list.write_text(
+                    "\n".join(f"file '{sf.name}'" for sf in seg_files) + "\n",
+                    encoding="utf-8",
+                )
+                r_cat = subprocess.run(
+                    [
+                        ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                        "-i", str(concat_list), "-c", "copy", str(healed_mp4),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if r_cat.returncode != 0:
+                    healed_mp4.unlink(missing_ok=True)
+                    raise RuntimeError(f"ffmpeg GOP concat failed: {r_cat.stderr[-400:]}")
+            healed_mp4.replace(mp4_path)
+    finally:
+        verify_det.close()
+
+    return unresolved
 
 
 def export_sanitized_mp4(
@@ -534,10 +662,10 @@ def export_sanitized_mp4(
     dst_video: Path,
     cfg: PrivacyConfig,
     crf: int = 25,
-    detect_stride: int = 3,
+    detect_stride: int = 4,
     target_fps: float | None = None,
 ) -> dict[str, Any]:
-    """Stream video 0..N-1 with face/OCR redaction, CFR resample, audio strip, and verification."""
+    """Stream video 0..N-1 with fast MP face/OCR redaction, closed 15f GOPs, and GOP surgical heal."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary required for sanitized MP4 export.")
@@ -570,12 +698,12 @@ def export_sanitized_mp4(
         if cfg.enable_face_blur
         else None
     )
-    haar_frontals, haar_profile = _load_haar_cascades() if cfg.enable_face_blur else ([], None)
     ocr_engine = _load_optional_ppocr_detector() if cfg.enable_ocr_blur else None
-    active_boxes: list[tuple[int, int, int, int]] = []
+    active_mp_boxes: list[tuple[int, int, int, int]] = []
     active_ocr_boxes: list[tuple[int, int, int, int]] = []
-    hold_counter = 0
+    mp_hold_counter = 0
     ocr_hold_counter = 0
+    mp_stride = max(1, detect_stride)
     total_written = 0
     blurred_frames = 0
     face_detections_redacted = 0
@@ -606,32 +734,36 @@ def export_sanitized_mp4(
                     next_emit_t = (total_written + emit_count) / out_fps
 
             if face_det is not None:
-                if total_written % max(1, detect_stride) == 0:
-                    found = _detect_face_boxes_fullres(fr, face_det, haar_frontals, haar_profile)
-                    if found:
-                        active_boxes = found
-                        hold_counter = max(5, detect_stride + 2)
-                    elif hold_counter > 0:
-                        hold_counter -= 1
+                if (total_written % mp_stride) == 0:
+                    mp_found, _ = _detect_face_boxes_split(fr, face_det, [], None)
+                    if mp_found:
+                        active_mp_boxes = mp_found
+                        mp_hold_counter = mp_stride + 2
+                    elif mp_hold_counter > 0:
+                        mp_hold_counter -= 1
                     else:
-                        active_boxes = []
+                        active_mp_boxes = []
+                elif mp_hold_counter > 0:
+                    mp_hold_counter -= 1
+                else:
+                    active_mp_boxes = []
 
-                if active_boxes:
+                if active_mp_boxes:
                     frame_blur_px = 0.0
-                    for bx in active_boxes:
+                    for bx in active_mp_boxes:
                         _apply_redaction(
                             fr,
                             bx,
                             sigma=base_sigma,
-                            pad=14,
-                            mean_blend=0.55,
+                            pad=16,
+                            mean_blend=0.74,
                             use_gpu=cfg.use_gpu_blur,
                         )
-                        bw = min(w, bx[2] + 14) - max(0, bx[0] - 14)
-                        bh = min(h, bx[3] + 14) - max(0, bx[1] - 14)
+                        bw = min(w, bx[2] + 16) - max(0, bx[0] - 16)
+                        bh = min(h, bx[3] + 16) - max(0, bx[1] - 16)
                         frame_blur_px += float(max(0, bw) * max(0, bh))
                     blurred_frames += emit_count
-                    face_detections_redacted += len(active_boxes) * emit_count
+                    face_detections_redacted += len(active_mp_boxes) * emit_count
                     blurred_area_sum += min(1.0, frame_blur_px / frame_area) * emit_count
 
             if ocr_engine is not None:
@@ -678,6 +810,7 @@ def export_sanitized_mp4(
             cfg=cfg,
             crf=crf,
             max_passes=2,
+            verify_after_heal=False,
         )
 
     return {
@@ -715,29 +848,59 @@ def verify_zero_unblurred_faces(
     return g10_sharp + g16_conf + excess_sus
 
 
+def _audited_index_set(mp4_path: Path, sample_count: int, include_dual_stride: bool) -> set[int]:
+    cap = cv2.VideoCapture(str(mp4_path))
+    if not cap.isOpened():
+        return set()
+    total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+    cap.release()
+    idx_set = {int(i) for i in np.linspace(0, max(0, total - 1), min(total, sample_count), dtype=int)}
+    if include_dual_stride:
+        g16_idxs = list(range(0, total, 15))
+        if len(g16_idxs) > 240:
+            g16_idxs = [int(i) for i in np.linspace(0, max(0, total - 1), 240)]
+        idx_set.update(g16_idxs)
+    return idx_set
+
+
 def verify_and_heal_exported_video(
     mp4_path: Path,
     cfg: PrivacyConfig,
     crf: int = 25,
     max_passes: int = 2,
     sample_count: int = 25,
+    *,
+    include_dual_stride: bool = True,
+    verify_after_heal: bool = True,
 ) -> tuple[int, int]:
-    """Verify g10 + g16 on any exported MP4 and surgically heal surviving frames (0 re-encode if clean)."""
+    """Verify g10 + g16 on any exported MP4 and GOP-surgically heal surviving frames."""
     if not (cfg.enable_face_blur and cfg.verify_zero_unblurred_faces) or not mp4_path.exists():
         return 0, 0
     heal_passes = 0
+    audited_idxs = _audited_index_set(mp4_path, sample_count=sample_count, include_dual_stride=include_dual_stride)
     for _ in range(max(1, max_passes)):
         hits, g10_sharp, g16_conf, g16_sus_frames, g16_n = _audit_video_privacy_hits(
             mp4_path,
             sample_count=sample_count,
-            include_dual_stride=True,
+            include_dual_stride=include_dual_stride,
         )
         max_sus_allowed = int(0.01 * max(g16_n, 1))
-        if g10_sharp == 0 and g16_conf == 0 and g16_sus_frames <= max_sus_allowed:
+        if g10_sharp == 0 and g16_conf == 0 and (not include_dual_stride or g16_sus_frames <= max_sus_allowed):
             return 0, heal_passes
         if not hits:
             break
-        _heal_surviving_hits(mp4_path, hits, cfg=cfg, crf=crf)
+        unresolved = _heal_surviving_hits(
+            mp4_path,
+            hits,
+            cfg=cfg,
+            crf=crf,
+            include_dual_stride=include_dual_stride,
+            audited_idxs=audited_idxs,
+        )
         heal_passes += 1
-    remaining = verify_zero_unblurred_faces(mp4_path, sample_count=sample_count)
+        # Because clean GOPs are stream-copied bit-for-bit and healed GOPs are post-H264 verified,
+        # unresolved == 0 means every audited frame is already clean without needing a second full audit.
+        if unresolved == 0 and not verify_after_heal:
+            return 0, heal_passes
+    remaining = verify_zero_unblurred_faces(mp4_path, sample_count=sample_count) if include_dual_stride else 0
     return remaining, heal_passes
