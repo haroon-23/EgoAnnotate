@@ -1120,7 +1120,7 @@ def _open_ffmpeg_writer(
         "-",
     ]
     if use_nvenc:
-        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-video_track_timescale", "90000"])
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1", "-video_track_timescale", "90000"])
     else:
         cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-crf", str(crf), "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-video_track_timescale", "90000"])
     cmd.extend(["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(dst_path)])
@@ -1272,7 +1272,14 @@ def _render_distinct_deliverables(
 
             # 2. side_by_side.mp4 (left: sanitized ego; right: live kinematic trajectory + tactile telemetry)
             sbs = np.full((sbs_h, sbs_w, 3), 72, dtype=np.uint8)
-            sbs[:, :sbs_half_w] = cv2.resize(raw_bgr, (sbs_half_w, sbs_h), interpolation=cv2.INTER_AREA)
+            rh_s, rw_s = raw_bgr.shape[:2]
+            sc_sbs = min(sbs_half_w / max(rw_s, 1), sbs_h / max(rh_s, 1))
+            nw_s = max(2, min(sbs_half_w, int(round(rw_s * sc_sbs))))
+            nh_s = max(2, min(sbs_h, int(round(rh_s * sc_sbs))))
+            ox_s, oy_s = (sbs_half_w - nw_s) // 2, (sbs_h - nh_s) // 2
+            sbs[oy_s : oy_s + nh_s, ox_s : ox_s + nw_s] = cv2.resize(
+                raw_bgr, (nw_s, nh_s), interpolation=cv2.INTER_AREA
+            )
             cv2.line(sbs, (sbs_half_w, 0), (sbs_half_w, sbs_h), (90, 110, 130), 2)
             px0 = sbs_half_w + 24
             cv2.putText(

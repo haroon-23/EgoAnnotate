@@ -108,6 +108,8 @@ def _build_ffmpeg_video_cmd(
                 "0",
                 "-g",
                 "15",
+                "-no-scenecut",
+                "1",
                 "-pix_fmt",
                 "yuv420p",
                 "-video_track_timescale",
@@ -920,3 +922,28 @@ def verify_and_heal_exported_video(
             return 0, heal_passes
     remaining = verify_zero_unblurred_faces(mp4_path, sample_count=sample_count) if include_dual_stride else 0
     return remaining, heal_passes
+
+
+def redact_frames_for_vlm(
+    frames_bgr: list[np.ndarray],
+    *,
+    enable_face_blur: bool = True,
+) -> list[np.ndarray]:
+    """Return face-redacted copies of sampled keyframes before sending to any local or remote VLM."""
+    if not enable_face_blur or not frames_bgr:
+        return list(frames_bgr)
+    det = mp.solutions.face_detection.FaceDetection(
+        model_selection=1,
+        min_detection_confidence=0.35,
+    )
+    out: list[np.ndarray] = []
+    try:
+        for bgr in frames_bgr:
+            img = bgr.copy()
+            mp_b, _ = _detect_face_boxes_split(img, det, [], None, also_fullres_mp=True)
+            for bx in mp_b:
+                _apply_redaction(img, bx, sigma=32.0, pad=16, mean_blend=0.75)
+            out.append(img)
+    finally:
+        det.close()
+    return out

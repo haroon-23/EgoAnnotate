@@ -14,7 +14,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import yaml
 import mujoco as mj
-import mink
+try:
+    import mink
+except ImportError:
+    mink = None  # type: ignore[assignment]
 from scipy.spatial.transform import Rotation
 
 try:

@@ -295,7 +295,7 @@ def render_full_qa_overlay_video(
         "-s", f"{w}x{h}", "-r", f"{fps:.6f}", "-i", "-",
     ]
     if use_nvenc:
-        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15"])
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1"])
     else:
         cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-crf", str(crf)])
     cmd.extend(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-an", str(out_video)])

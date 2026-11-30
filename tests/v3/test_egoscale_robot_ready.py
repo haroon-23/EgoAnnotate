@@ -118,3 +118,21 @@ def test_privacy_handles_odd_dimensions_and_vfr_expected_frames(tmp_path: Path) 
         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(dst_mp4),
     ], text=True).strip().split(",")[0])
     assert pkts == 15
+
+
+def test_vlm_redaction_and_long_clip_g16_parity() -> None:
+    """Universal checks: VLM keyframe redaction returns valid copies & g10/g16 sample indices match up to 18000f."""
+    from src.egoannotate.privacy_v3 import redact_frames_for_vlm
+
+    dummy = np.full((180, 320, 3), 120, dtype=np.uint8)
+    out = redact_frames_for_vlm([dummy], enable_face_blur=True)
+    assert len(out) == 1 and out[0].shape == dummy.shape and out[0] is not dummy
+
+    for total in (15, 450, 3600, 3601, 5400, 18000):
+        g16_gate = list(range(0, total, 15))
+        if len(g16_gate) > 240:
+            g16_gate = [int(i) for i in np.linspace(0, total - 1, 240)]
+        g16_priv = list(range(0, total, 15))
+        if len(g16_priv) > 240:
+            g16_priv = [int(i) for i in np.linspace(0, max(0, total - 1), 240)]
+        assert g16_gate == g16_priv

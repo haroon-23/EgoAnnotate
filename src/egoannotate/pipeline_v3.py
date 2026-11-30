@@ -215,8 +215,13 @@ class EgoAnnotateV3Pipeline:
                 vllm_api_key=self.cfg.semantic.vllm_api_key,
             )
             try:
+                from src.egoannotate.privacy_v3 import redact_frames_for_vlm
+
                 stride_disc = max(1, len(kf_bgrs) // 4)
-                disc_frames = kf_bgrs[::stride_disc][:4]
+                disc_frames = redact_frames_for_vlm(
+                    kf_bgrs[::stride_disc][:4],
+                    enable_face_blur=self.cfg.privacy.enable_face_blur,
+                )
                 scene_info = qwen_annotator.discover_scene_and_objects(disc_frames)
                 if scene_info.get("task_goal"):
                     language.task_goal = str(scene_info["task_goal"])
@@ -251,11 +256,19 @@ class EgoAnnotateV3Pipeline:
                 step = max(1, len(non_idle) // 16)
                 chosen = non_idle[::step][:16]
                 mid_idxs = [(s.start_frame + s.end_frame) // 2 for s in chosen]
-                seg_imgs = self._sample_video_frames_by_idx(
+                seg_imgs_raw = self._sample_video_frames_by_idx(
                     video_path,
                     mid_idxs,
                     fps_ratio=fps_ratio,
                 )
+                if self.cfg.privacy.enable_face_blur and seg_imgs_raw:
+                    from src.egoannotate.privacy_v3 import redact_frames_for_vlm
+
+                    ks_raw = list(seg_imgs_raw.keys())
+                    vs_red = redact_frames_for_vlm([seg_imgs_raw[k] for k in ks_raw], enable_face_blur=True)
+                    seg_imgs = dict(zip(ks_raw, vs_red))
+                else:
+                    seg_imgs = seg_imgs_raw
                 captioned = 0
                 sample_captions: list[str] = []
                 for seg, mfi in zip(chosen, mid_idxs):

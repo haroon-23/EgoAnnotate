@@ -65,6 +65,20 @@ def probe_video_ffprobe(video_path: Path) -> dict[str, Any]:
 
     width = int(vs.get("width", 0))
     height = int(vs.get("height", 0))
+    rot_deg = 0
+    raw_rot = vs.get("tags", {}).get("rotate")
+    if raw_rot is None:
+        for sd in vs.get("side_data_list", []) or []:
+            if "rotation" in sd:
+                raw_rot = sd["rotation"]
+                break
+    if raw_rot is not None:
+        try:
+            rot_deg = int(round(float(raw_rot)))
+        except (TypeError, ValueError):
+            rot_deg = 0
+    if abs(rot_deg) % 180 == 90:
+        width, height = height, width
     duration_s = float(vs.get("duration") or data.get("format", {}).get("duration") or 0.0)
     nb_frames_raw = vs.get("nb_frames")
     if nb_frames_raw and str(nb_frames_raw).isdigit():
@@ -83,6 +97,7 @@ def probe_video_ffprobe(video_path: Path) -> dict[str, Any]:
         "duration_s": duration_s if duration_s > 0 else nb_frames / max(fps, 1.0),
         "codec": str(vs.get("codec_name", "unknown")),
         "has_audio": len(a_streams) > 0,
+        "rotation_deg": rot_deg,
         "tags": vs.get("tags", {}),
     }
 
