@@ -214,7 +214,8 @@ def pack_sharded_lerobot_v3(
                     ep_stat_entry[skey] = _array_stats(arr)
             per_episode_stats.append(ep_stat_entry)
 
-            dur_s = float(rep["video"]["duration_s"])
+            fps_ep = float(rep.get("video", {}).get("processing_fps") or ep_info.get("fps") or 30.0)
+            dur_s = float(ep_len) / max(fps_ep, 1e-6)
             ep_goal = str(rep.get("language", {}).get("task_goal", "Manipulate object"))
             if ep_goal not in global_tasks:
                 global_tasks[ep_goal] = len(global_tasks)

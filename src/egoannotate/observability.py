@@ -258,6 +258,7 @@ def render_full_qa_overlay_video(
     sanitized_video: Path,
     out_video: Path,
     crf: int = 28,
+    privacy_cfg: Any | None = None,
 ) -> dict[str, Any]:
     """Stream ALL frames 0..N-1 of the sanitized video and burn in skeletons, bboxes, verbs & tactile HUD."""
     ffmpeg = shutil.which("ffmpeg")
@@ -268,8 +269,10 @@ def render_full_qa_overlay_video(
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for QA overlay: {sanitized_video}")
 
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    w = max(2, src_w - (src_w % 2))
+    h = max(2, src_h - (src_h % 2))
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     out_video.parent.mkdir(parents=True, exist_ok=True)
 
@@ -281,34 +284,21 @@ def render_full_qa_overlay_video(
             seg_by_frame[fi] = f"{s.verb} ({s.acting_hand})"
             grasp_by_frame[fi] = s.grasp_type
 
+    from src.egoannotate.config import PrivacyConfig
+    from src.egoannotate.privacy_v3 import probe_nvenc_available, verify_and_heal_exported_video
+
+    p_cfg = privacy_cfg if privacy_cfg is not None else PrivacyConfig(use_gpu_blur=False, use_nvenc=False)
+    use_nvenc = bool(getattr(p_cfg, "use_nvenc", False) and probe_nvenc_available(ffmpeg))
     cmd = [
-        ffmpeg,
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-s",
-        f"{w}x{h}",
-        "-r",
-        f"{fps:.6f}",
-        "-i",
-        "-",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        "-an",
-        str(out_video),
+        ffmpeg, "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{w}x{h}", "-r", f"{fps:.6f}", "-i", "-",
     ]
+    if use_nvenc:
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15"])
+    else:
+        cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-crf", str(crf)])
+    cmd.extend(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-an", str(out_video)])
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
     written = 0
@@ -317,6 +307,8 @@ def render_full_qa_overlay_video(
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 break
+            if bgr.shape[1] != w or bgr.shape[0] != h:
+                bgr = np.ascontiguousarray(bgr[:h, :w])
             if written < n_frames:
                 fr = ir.frames[written]
                 for hand, col in ((fr.left_hand, (80, 220, 120)), (fr.right_hand, (40, 170, 255))):
@@ -339,7 +331,7 @@ def render_full_qa_overlay_video(
                         1,
                         cv2.LINE_AA,
                     )
-                cv2.rectangle(bgr, (0, 0), (w, 42), (16, 20, 26), -1)
+                cv2.rectangle(bgr, (0, 0), (w, 42), (68, 74, 82), -1)
                 hud_txt = (
                     f"F:{written:04d}/{n_frames} {fr.timestamp_s:6.2f}s | "
                     f"ACT:{seg_by_frame[written]} | GRASP:{grasp_by_frame[written]} | "
@@ -356,4 +348,8 @@ def render_full_qa_overlay_video(
 
     if rc != 0:
         raise RuntimeError(f"ffmpeg failed rendering QA overlay ({rc})")
+    if p_cfg.enable_face_blur and p_cfg.verify_zero_unblurred_faces:
+        verify_and_heal_exported_video(
+            out_video, cfg=p_cfg, crf=crf, max_passes=1, include_dual_stride=True, verify_after_heal=False
+        )
     return {"qa_overlay_mp4": str(out_video), "frames_rendered": written, "size_bytes": out_video.stat().st_size}

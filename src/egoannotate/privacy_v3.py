@@ -664,6 +664,7 @@ def export_sanitized_mp4(
     crf: int = 25,
     detect_stride: int = 4,
     target_fps: float | None = None,
+    expected_frames: int | None = None,
 ) -> dict[str, Any]:
     """Stream video 0..N-1 with fast MP face/OCR redaction, closed 15f GOPs, and GOP surgical heal."""
     ffmpeg = shutil.which("ffmpeg")
@@ -675,8 +676,10 @@ def export_sanitized_mp4(
     if not cap.isOpened():
         raise RuntimeError(f"Could not open source video: {src_video}")
 
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    w = max(2, src_w - (src_w % 2))
+    h = max(2, src_h - (src_h % 2))
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     do_resample = (
         target_fps is not None
@@ -714,12 +717,16 @@ def export_sanitized_mp4(
 
     src_idx = 0
     next_emit_t = 0.0
+    last_raw_bytes: bytes | None = None
+    frame_cap = int(expected_frames) if (expected_frames is not None and int(expected_frames) > 0) else None
 
     try:
         while True:
             ok, fr = cap.read()
             if not ok or fr is None:
                 break
+            if fr.shape[1] != w or fr.shape[0] != h:
+                fr = np.ascontiguousarray(fr[:h, :w])
             src_t = src_idx / max(src_fps, 1e-6)
             src_idx += 1
 
@@ -789,8 +796,17 @@ def export_sanitized_mp4(
                     text_regions_blurred += len(active_ocr_boxes) * emit_count
 
             raw_bytes = fr.tobytes()
+            last_raw_bytes = raw_bytes
             for _ in range(emit_count):
+                if frame_cap is not None and total_written >= frame_cap:
+                    break
                 proc.stdin.write(raw_bytes)
+                total_written += 1
+            if frame_cap is not None and total_written >= frame_cap:
+                break
+        if frame_cap is not None and last_raw_bytes is not None:
+            while total_written < frame_cap:
+                proc.stdin.write(last_raw_bytes)
                 total_written += 1
     finally:
         cap.release()

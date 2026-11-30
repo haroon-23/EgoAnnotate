@@ -242,12 +242,13 @@ def export_lerobot_v3(
         cfg=cfg.privacy,
         crf=cfg.export.video_crf,
         target_fps=(ir.video.processing_fps if cfg.runtime.normalize_fps_cfr else None),
+        expected_frames=n if n > 0 else None,
     )
 
     features_meta: dict[str, Any] = {
         "observation.images.ego": {
             "dtype": "video",
-            "shape": [ir.video.height, ir.video.width, 3],
+            "shape": [max(2, ir.video.height - (ir.video.height % 2)), max(2, ir.video.width - (ir.video.width % 2)), 3],
             "names": ["height", "width", "channel"],
             "info": {
                 "video.fps": ir.video.processing_fps,
@@ -375,7 +376,7 @@ def export_lerobot_v3(
         "videos/observation.images.ego/chunk_index": 0,
         "videos/observation.images.ego/file_index": 0,
         "videos/observation.images.ego/from_timestamp": 0.0,
-        "videos/observation.images.ego/to_timestamp": float(ir.video.duration_s),
+        "videos/observation.images.ego/to_timestamp": round(float(n) / max(float(ir.video.processing_fps), 1e-6), 6),
         "robot_readiness_score": ir.quality.robot_readiness_score,
         "quality_verdict": ir.quality.verdict,
         "environment_tag": ir.language.environment_tag,
@@ -398,7 +399,7 @@ def export_lerobot_v3(
                 "videos/observation.images.ego/file_index": pa.array([0], type=pa.int64()),
                 "videos/observation.images.ego/from_timestamp": pa.array([0.0], type=pa.float64()),
                 "videos/observation.images.ego/to_timestamp": pa.array(
-                    [float(ir.video.duration_s)], type=pa.float64()
+                    [round(float(n) / max(float(ir.video.processing_fps), 1e-6), 6)], type=pa.float64()
                 ),
                 "robot_readiness_score": pa.array(
                     [float(ir.quality.robot_readiness_score)], type=pa.float32()
@@ -525,7 +526,7 @@ def export_rlds_oxe(
     return {"root": str(rlds_dir), "npz": str(npz_path), "steps": n}
 
 
-def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 24) -> np.ndarray | None:
+def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 16) -> np.ndarray | None:
     if not video_path.exists():
         return None
     cap = cv2.VideoCapture(str(video_path))
@@ -533,8 +534,8 @@ def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 2
         return None
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 64)
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 36)
-    tw = max(32, round(target_h * float(w) / max(float(h), 1.0)))
-    th = max(24, target_h)
+    tw = max(24, round(target_h * float(w) / max(float(h), 1.0)))
+    th = max(16, target_h)
     arr = np.zeros((max(n_frames, 1), th, tw, 3), dtype=np.uint8)
     idx = 0
     last_rgb: np.ndarray | None = None
@@ -582,7 +583,7 @@ def export_canonical_hdf5(
         hf.attrs["task_goal"] = ir.language.task_goal
 
         if sanitized_mp4 is not None and len(ir.frames) > 0:
-            compact_rgb = _read_compact_video_array(sanitized_mp4, len(ir.frames), target_h=24)
+            compact_rgb = _read_compact_video_array(sanitized_mp4, len(ir.frames), target_h=16)
             if compact_rgb is not None:
                 g_obs = hf.create_group("obs")
                 chunk_t = min(300, max(1, len(compact_rgb)))

@@ -47,11 +47,11 @@ def annotate_video(
     report = pipe.run_video(Path(video_path), out_p, episode_id=episode_id)
 
     if generate_qa_artifacts:
-        report["qa_artifacts"] = export_qa_artifacts(out_p, render_overlay=cfg.export.render_qa_overlay)
+        report["qa_artifacts"] = export_qa_artifacts(out_p, render_overlay=cfg.export.render_qa_overlay, privacy_cfg=cfg.privacy)
     return report
 
 
-def export_qa_artifacts(run_dir: str | Path, *, render_overlay: bool = True) -> dict[str, Any]:
+def export_qa_artifacts(run_dir: str | Path, *, render_overlay: bool = True, privacy_cfg: Any | None = None) -> dict[str, Any]:
     """Generate qa_report.html, interactive offline viewer_3d.html, and full-video qa_overlay.mp4 from a run directory."""
     r_dir = Path(run_dir)
     ir_path = r_dir / "parquet_json" / "episode_ir.json"
@@ -67,7 +67,7 @@ def export_qa_artifacts(run_dir: str | Path, *, render_overlay: bool = True) -> 
 
     sanitized_mp4 = r_dir / "lerobot_v3" / "videos" / "observation.images.ego" / "chunk-000" / "file-000.mp4"
     if render_overlay and sanitized_mp4.exists():
-        out["overlay"] = render_full_qa_overlay_video(ir, sanitized_mp4, r_dir / "qa_overlay.mp4")
+        out["overlay"] = render_full_qa_overlay_video(ir, sanitized_mp4, r_dir / "qa_overlay.mp4", privacy_cfg=privacy_cfg)
     return out
 
 

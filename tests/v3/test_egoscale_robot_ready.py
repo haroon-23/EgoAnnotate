@@ -82,3 +82,39 @@ def test_vendored_franka_urdf_exists_and_is_portable() -> None:
     txt = urdf.read_text(encoding="utf-8")
     assert "panda_joint1" in txt and "panda_link8" in txt
     assert "/tmp/" not in txt and "site-packages" not in txt
+
+
+def test_privacy_handles_odd_dimensions_and_vfr_expected_frames(tmp_path: Path) -> None:
+    """Universal video guard: odd-dimension VFR clips encode cleanly with exact expected_frames packet parity."""
+    import subprocess
+    import cv2
+    from src.egoannotate.config import PrivacyConfig
+    from src.egoannotate.privacy_v3 import export_sanitized_mp4
+
+    src_mp4 = tmp_path / "odd_clip.mp4"
+    # Build a 12-frame odd-dimension (163x121) clip using mjpeg/mp4v container
+    vw = cv2.VideoWriter(str(src_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (163, 121))
+    assert vw.isOpened()
+    rng = np.random.default_rng(7)
+    for k in range(12):
+        fr = rng.integers(40, 200, size=(121, 163, 3), dtype=np.uint8)
+        cv2.circle(fr, (40 + k * 5, 60), 12, (20, 220, 240), -1)
+        vw.write(fr)
+    vw.release()
+
+    dst_mp4 = tmp_path / "sanitized.mp4"
+    cfg = PrivacyConfig(use_gpu_blur=False, use_nvenc=False, enable_ocr_blur=False)
+    rep = export_sanitized_mp4(src_mp4, dst_mp4, cfg=cfg, crf=25, expected_frames=15)
+    assert rep["frames_written"] == 15
+    assert rep["privacy_pass"] is True
+
+    cap = cv2.VideoCapture(str(dst_mp4))
+    assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 162
+    assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 120
+    cap.release()
+
+    pkts = int(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(dst_mp4),
+    ], text=True).strip().split(",")[0])
+    assert pkts == 15
