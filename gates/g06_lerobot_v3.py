@@ -110,7 +110,11 @@ def main() -> int:
             from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
         except ImportError:
             from lerobot.datasets.lerobot_dataset import LeRobotDataset
-        ds = LeRobotDataset(repo_id="local/verify_v3", root=str(lr_dir))
+        import inspect as _insp
+        _ds_kwargs = {"repo_id": "local/verify_v3", "root": str(lr_dir)}
+        if "video_backend" in _insp.signature(LeRobotDataset.__init__).parameters:
+            _ds_kwargs["video_backend"] = "pyav"
+        ds = LeRobotDataset(**_ds_kwargs)
         loader = torch.utils.data.DataLoader(ds, batch_size=2, shuffle=False)
         batch = next(iter(loader))
         dataloader_ok = True

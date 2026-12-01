@@ -18,41 +18,49 @@ from src.egoannotate.exporters_v3 import _array_stats
 from src.egoannotate.policy_gate import validate_lerobot_v3_dataset
 
 
-def _concat_mp4_files(mp4_paths: list[Path], dst_mp4: Path) -> None:
+def _concat_mp4_files(mp4_paths: list[Path], dst_mp4: Path, target_fps: float | None = None) -> None:
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
-    if len(mp4_paths) == 1:
+    ffmpeg = shutil.which("ffmpeg")
+    if len(mp4_paths) == 1 and target_fps is None:
         shutil.copy2(mp4_paths[0], dst_mp4)
         return
-    ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary required to concatenate LeRobot v3.0 video shards.")
-    list_file = dst_mp4.with_suffix(".concat.txt")
-    list_file.write_text(
-        "\n".join(f"file '{p.resolve()}'" for p in mp4_paths) + "\n",
-        encoding="utf-8",
-    )
-    try:
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(list_file),
-            "-c",
-            "copy",
-            "-an",
-            str(dst_mp4),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="ego_shard_mux_") as td:
+        td_p = Path(td)
+        combined_h264 = td_p / "shard.h264"
+        with combined_h264.open("wb") as out_bs:
+            for idx_p, mp in enumerate(mp4_paths):
+                seg_bs = td_p / f"p_{idx_p:04d}.h264"
+                r_bs = subprocess.run(
+                    [
+                        ffmpeg, "-y", "-loglevel", "error", "-i", str(mp.resolve()),
+                        "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", str(seg_bs),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if r_bs.returncode != 0:
+                    raise RuntimeError(f"ffmpeg shard Annex-B extract failed on {mp.name}: {r_bs.stderr.strip()}")
+                with seg_bs.open("rb") as in_bs:
+                    shutil.copyfileobj(in_bs, out_bs, length=1 << 20)
+                seg_bs.unlink(missing_ok=True)
+        mux_fps = float(target_fps) if (target_fps is not None and target_fps > 0) else 30.0
+        res = subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-fflags", "+genpts", "-r", f"{mux_fps:.6f}", "-f", "h264", "-i", str(combined_h264),
+                "-c:v", "copy", "-video_track_timescale", "90000",
+                "-movflags", "+faststart", "-an", str(dst_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg shard concat failed: {res.stderr.strip()}")
-    finally:
-        list_file.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg shard CFR remux failed: {res.stderr.strip()}")
 
 
 def pack_sharded_lerobot_v3(
@@ -88,6 +96,7 @@ def pack_sharded_lerobot_v3(
     shard_video_spec: tuple[int, int, int] | None = None
     global_frame_cursor = 0
     base_info: dict[str, Any] | None = None
+    dataset_fps: float = 30.0
 
     stats_acc: dict[str, list[np.ndarray]] = {
         "observation.state": [],
@@ -105,7 +114,7 @@ def pack_sharded_lerobot_v3(
             return
         combined = pa.concat_tables(shard_tables, promote_options="default")
         pq.write_table(combined, data_dir / f"file-{shard_idx:03d}.parquet")
-        _concat_mp4_files(shard_videos, vid_dir / f"file-{shard_idx:03d}.mp4")
+        _concat_mp4_files(shard_videos, vid_dir / f"file-{shard_idx:03d}.mp4", target_fps=dataset_fps)
         shard_idx += 1
         shard_tables = []
         shard_videos = []
@@ -138,6 +147,7 @@ def pack_sharded_lerobot_v3(
             ep_info = json.loads(info_src.read_text(encoding="utf-8"))
             if base_info is None:
                 base_info = ep_info
+                dataset_fps = float(ep_info.get("fps") or rep.get("video", {}).get("processing_fps") or 30.0)
             tbl = pq.read_table(pq_src)
             ep_len = tbl.num_rows
             if ep_len == 0:
@@ -203,6 +213,11 @@ def pack_sharded_lerobot_v3(
                 elif cname == "subtask_index":
                     orig_st = np.asarray(tbl[cname].to_pylist(), dtype=np.int64)
                     new_cols[cname] = pa.array(orig_st + subtask_offset, type=pa.int64())
+                elif cname == "timestamp":
+                    new_cols[cname] = pa.array(
+                        np.arange(ep_len, dtype=np.float64) / max(dataset_fps, 1e-6),
+                        type=pa.float64(),
+                    )
                 else:
                     new_cols[cname] = tbl[cname]
 
@@ -214,7 +229,7 @@ def pack_sharded_lerobot_v3(
                     ep_stat_entry[skey] = _array_stats(arr)
             per_episode_stats.append(ep_stat_entry)
 
-            fps_ep = float(rep.get("video", {}).get("processing_fps") or ep_info.get("fps") or 30.0)
+            fps_ep = dataset_fps
             dur_s = float(ep_len) / max(fps_ep, 1e-6)
             ep_goal = str(rep.get("language", {}).get("task_goal", "Manipulate object"))
             if ep_goal not in global_tasks:

@@ -1123,7 +1123,7 @@ def _open_ffmpeg_writer(
         cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1", "-video_track_timescale", "90000"])
     else:
         cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-crf", str(crf), "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-video_track_timescale", "90000"])
-    cmd.extend(["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(dst_path)])
+    cmd.extend(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-movflags", "+faststart", "-an", str(dst_path)])
     return _AsyncFfmpegPipe(subprocess.Popen(cmd, stdin=subprocess.PIPE))
 
 
@@ -1380,7 +1380,7 @@ def _render_distinct_deliverables(
     if privacy_cfg is not None:
         for d_vid in (ov_path, sbs_path, me_path):
             verify_and_heal_exported_video(
-                d_vid, cfg=privacy_cfg, crf=25, max_passes=1, include_dual_stride=True, verify_after_heal=False
+                d_vid, cfg=privacy_cfg, crf=25, max_passes=2, include_dual_stride=True, verify_after_heal=True
             )
 
     return {

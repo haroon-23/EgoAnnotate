@@ -534,8 +534,22 @@ def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 1
         return None
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 64)
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 36)
-    tw = max(24, round(target_h * float(w) / max(float(h), 1.0)))
-    th = max(16, target_h)
+    aspect = float(w) / max(float(h), 1.0)
+    min_dim = max(16, int(target_h))
+    dims = [
+        (cand, max(min_dim, int(round(cand * aspect))))
+        if aspect >= 1.0
+        else (max(min_dim, int(round(cand / max(aspect, 1e-6)))), cand)
+        for cand in range(min_dim, 97)
+    ]
+
+    def _aspect_delta(pair: tuple[int, int]) -> float:
+        return abs((float(pair[1]) / float(pair[0])) - aspect) / max(aspect, 1e-6)
+
+    th, tw = next(
+        (pair for pair in dims if _aspect_delta(pair) < 0.015),
+        min(dims, key=_aspect_delta),
+    )
     arr = np.zeros((max(n_frames, 1), th, tw, 3), dtype=np.uint8)
     idx = 0
     last_rgb: np.ndarray | None = None

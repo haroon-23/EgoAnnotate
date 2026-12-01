@@ -632,26 +632,39 @@ def _heal_surviving_hits(
                 if local_hits:
                     unresolved += len(local_hits)
 
+            # Lossless Annex-B H.264 bitstream concat + fresh CFR remux at exact fps & 90kHz timescale.
+            # Prevents MP4 track timescale mismatch (15360 vs 90000) from stretching duration or breaking seek indices.
             healed_mp4 = mp4_path.with_suffix(".heal.mp4")
-            if len(seg_files) == 1:
-                shutil.copy2(seg_files[0], healed_mp4)
-            else:
-                concat_list = seg_dir / "concat.txt"
-                concat_list.write_text(
-                    "\n".join(f"file '{sf.name}'" for sf in seg_files) + "\n",
-                    encoding="utf-8",
-                )
-                r_cat = subprocess.run(
-                    [
-                        ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                        "-i", str(concat_list), "-c", "copy", str(healed_mp4),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if r_cat.returncode != 0:
-                    healed_mp4.unlink(missing_ok=True)
-                    raise RuntimeError(f"ffmpeg GOP concat failed: {r_cat.stderr[-400:]}")
+            combined_h264 = seg_dir / "combined.h264"
+            with combined_h264.open("wb") as out_bs:
+                for sf in seg_files:
+                    seg_bs = sf.with_suffix(".h264")
+                    r_bs = subprocess.run(
+                        [
+                            ffmpeg, "-y", "-loglevel", "error", "-i", str(sf),
+                            "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", str(seg_bs),
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if r_bs.returncode != 0:
+                        raise RuntimeError(f"ffmpeg Annex-B extract failed on {sf.name}: {r_bs.stderr[-400:]}")
+                    with seg_bs.open("rb") as in_bs:
+                        shutil.copyfileobj(in_bs, out_bs, length=1 << 20)
+                    seg_bs.unlink(missing_ok=True)
+            r_mux = subprocess.run(
+                [
+                    ffmpeg, "-y", "-loglevel", "error",
+                    "-fflags", "+genpts", "-r", f"{fps:.6f}", "-f", "h264", "-i", str(combined_h264),
+                    "-c:v", "copy", "-video_track_timescale", "90000",
+                    "-movflags", "+faststart", "-an", str(healed_mp4),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if r_mux.returncode != 0:
+                healed_mp4.unlink(missing_ok=True)
+                raise RuntimeError(f"ffmpeg CFR remux failed: {r_mux.stderr[-400:]}")
             healed_mp4.replace(mp4_path)
     finally:
         verify_det.close()
@@ -687,7 +700,7 @@ def export_sanitized_mp4(
         target_fps is not None
         and target_fps > 1.0
         and src_fps > 1.0
-        and abs(src_fps - float(target_fps)) / float(target_fps) > 0.002
+        and abs(src_fps - float(target_fps)) / float(target_fps) > 0.0002
     )
     out_fps = float(target_fps) if (do_resample and target_fps is not None) else src_fps
 
@@ -828,7 +841,7 @@ def export_sanitized_mp4(
             cfg=cfg,
             crf=crf,
             max_passes=2,
-            verify_after_heal=False,
+            verify_after_heal=True,
         )
 
     return {
