@@ -273,7 +273,7 @@ def render_full_qa_overlay_video(
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     w = max(2, src_w - (src_w % 2))
     h = max(2, src_h - (src_h % 2))
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    fps = float(ir.video.processing_fps or cap.get(cv2.CAP_PROP_FPS) or 30.0)
     out_video.parent.mkdir(parents=True, exist_ok=True)
 
     n_frames = len(ir.frames)
@@ -350,6 +350,6 @@ def render_full_qa_overlay_video(
         raise RuntimeError(f"ffmpeg failed rendering QA overlay ({rc})")
     if p_cfg.enable_face_blur and p_cfg.verify_zero_unblurred_faces:
         verify_and_heal_exported_video(
-            out_video, cfg=p_cfg, crf=crf, max_passes=1, include_dual_stride=True, verify_after_heal=False
+            out_video, cfg=p_cfg, crf=crf, max_passes=2, include_dual_stride=True, verify_after_heal=True
         )
     return {"qa_overlay_mp4": str(out_video), "frames_rendered": written, "size_bytes": out_video.stat().st_size}

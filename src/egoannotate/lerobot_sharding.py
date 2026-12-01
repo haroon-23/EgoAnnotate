@@ -354,10 +354,11 @@ def pack_sharded_lerobot_v3(
         )
         (meta_dir / "episodes.jsonl").unlink(missing_ok=True)
 
-        info_out = dict(base_info)
+        info_out = json.loads(json.dumps(base_info))
         info_out.update(
             {
                 "codebase_version": "v3.0",
+                "fps": dataset_fps,
                 "total_episodes": len(episode_rows),
                 "total_frames": global_frame_cursor,
                 "total_tasks": len(tasks_sorted),
@@ -365,6 +366,9 @@ def pack_sharded_lerobot_v3(
                 "total_shards": shard_idx,
             }
         )
+        ego_feat = (info_out.get("features") or {}).get("observation.images.ego")
+        if isinstance(ego_feat, dict) and isinstance(ego_feat.get("info"), dict):
+            ego_feat["info"]["video.fps"] = dataset_fps
         (meta_dir / "info.json").write_text(json.dumps(info_out, indent=2), encoding="utf-8")
 
         global_stats: dict[str, Any] = {"per_episode": per_episode_stats}

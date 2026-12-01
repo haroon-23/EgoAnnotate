@@ -1180,7 +1180,7 @@ def _render_distinct_deliverables(
         raise RuntimeError(f"Could not open sanitized training video: {sanitized_mp4}")
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or ir.video.processing_fps or 30.0)
+    fps = float(ir.video.processing_fps or cap.get(cv2.CAP_PROP_FPS) or 30.0)
     n_frames = len(ir.frames)
 
     # Pre-index segment caption by frame

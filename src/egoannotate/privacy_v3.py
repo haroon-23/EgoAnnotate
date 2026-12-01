@@ -176,40 +176,43 @@ def _apply_redaction(
     mean_blend: float = 0.72,
     use_gpu: bool = False,
 ) -> None:
-    """Fast downscale-upscale redaction: 100% solid across full box (+pad), feathered smoothly only outside."""
-    _ = sigma, use_gpu
+    """Wide Gaussian redaction: 100% solid inside box, smooth Gaussian feather outside (0 Haar step edges)."""
+    _ = mean_blend, use_gpu
     h, w = img.shape[:2]
     bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
-    pin = max(int(pad), int(round(max(bw, bh) * 0.14)))
-    pf = max(14, int(round(max(bw, bh) * 0.14)))
-    tot = pin + pf
-    x0 = max(0, box[0] - tot)
-    y0 = max(0, box[1] - tot)
-    x1 = min(w, box[2] + tot)
-    y1 = min(h, box[3] + tot)
+    pad_eff = max(int(pad), 20, int(round(max(bw, bh) * 0.35)))
+    x0 = max(0, box[0] - pad_eff)
+    y0 = max(0, box[1] - pad_eff)
+    x1 = min(w, box[2] + pad_eff)
+    y1 = min(h, box[3] + pad_eff)
     rw, rh = x1 - x0, y1 - y0
     if rw < 6 or rh < 6:
         return
 
     roi = img[y0:y1, x0:x1]
-    sw, sh = max(2, rw // 16), max(2, rh // 16)
-    small = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
-    blurred = cv2.resize(small, (rw, rh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
     roi_f = roi.astype(np.float32)
-    mean_col = roi_f.mean(axis=(0, 1), keepdims=True)
-    redacted = blurred * (1.0 - mean_blend) + mean_col * mean_blend
+    scale = 4 if min(rw, rh) >= 64 else (2 if min(rw, rh) >= 28 else 1)
+    if scale > 1:
+        sw, sh = max(4, rw // scale), max(4, rh // scale)
+        small = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
+        sig_s = max(5.0, min(sw, sh) * 0.28, float(sigma) / (scale * 2.0))
+        ks = max(9, (int(round(sig_s * 3.0)) | 1))
+        b_small = cv2.GaussianBlur(small, (ks, ks), sigmaX=sig_s, sigmaY=sig_s)
+        blurred = cv2.resize(b_small, (rw, rh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    else:
+        sig_f = max(12.0, min(rw, rh) * 0.28, float(sigma) * 0.6)
+        kf = max(15, (int(round(sig_f * 3.0)) | 1))
+        blurred = cv2.GaussianBlur(roi, (kf, kf), sigmaX=sig_f, sigmaY=sig_f).astype(np.float32)
 
     mask = np.zeros((rh, rw), dtype=np.float32)
-    ix0, iy0 = max(0, (box[0] - pin) - x0), max(0, (box[1] - pin) - y0)
-    ix1, iy1 = min(rw, (box[2] + pin) - x0), min(rh, (box[3] + pin) - y0)
-    mask[iy0:iy1, ix0:ix1] = 1.0
-    k = max(3, (pf * 2) | 1)
-    mask = cv2.GaussianBlur(mask, (k, k), sigmaX=max(2.0, pf * 0.45))
     bx0, by0 = max(0, box[0] - x0), max(0, box[1] - y0)
     bx1, by1 = min(rw, box[2] - x0), min(rh, box[3] - y0)
     mask[by0:by1, bx0:bx1] = 1.0
+    fk = max(15, (pad_eff | 1))
+    mask = cv2.GaussianBlur(mask, (fk, fk), sigmaX=max(4.0, pad_eff * 0.35))
+    mask[by0:by1, bx0:bx1] = 1.0
     alpha = mask[..., None]
-    img[y0:y1, x0:x1] = np.clip(roi_f * (1.0 - alpha) + redacted * alpha, 0.0, 255.0).astype(np.uint8)
+    img[y0:y1, x0:x1] = np.clip(roi_f * (1.0 - alpha) + blurred * alpha, 0.0, 255.0).astype(np.uint8)
 
 
 def _load_optional_ppocr_detector() -> Any | None:
@@ -593,22 +596,39 @@ def _heal_surviving_hits(
                 if not frames:
                     continue
 
-                for heal_it in range(6):
-                    pad_it = 18 + heal_it * 6
-                    blend_it = min(0.99, 0.78 + heal_it * 0.04)
-                    for lfi, bxs in local_hits.items():
-                        for delta in (-2, -1, 0, 1, 2):
-                            idx = lfi + delta
-                            if 0 <= idx < len(frames):
-                                for bx in bxs:
-                                    _apply_redaction(
-                                        frames[idx],
-                                        bx,
-                                        sigma=36.0,
-                                        pad=pad_it,
-                                        mean_blend=blend_it,
-                                        use_gpu=cfg.use_gpu_blur,
-                                    )
+                for enc_it in range(3):
+                    # Converge redactions in memory first so each hit GOP typically needs only 1 ffmpeg encode.
+                    for mem_it in range(3):
+                        pad_it = 20 + (enc_it * 3 + mem_it) * 6
+                        sig_it = 34.0 + (enc_it * 3 + mem_it) * 6.0
+                        for lfi, bxs in local_hits.items():
+                            for delta in (-2, -1, 0, 1, 2):
+                                idx = lfi + delta
+                                if 0 <= idx < len(frames):
+                                    for bx in bxs:
+                                        _apply_redaction(
+                                            frames[idx],
+                                            bx,
+                                            sigma=sig_it,
+                                            pad=pad_it,
+                                            use_gpu=cfg.use_gpu_blur,
+                                        )
+                        mem_hits: dict[int, list[tuple[int, int, int, int]]] = {}
+                        for w_fi in watch_local:
+                            if 0 <= w_fi < len(frames):
+                                mp_m, h_m = _detect_face_boxes_split(
+                                    frames[w_fi],
+                                    verify_det,
+                                    haar_frontals,
+                                    haar_profile,
+                                    also_fullres_mp=True,
+                                )
+                                if mp_m or h_m:
+                                    mem_hits[w_fi] = mp_m + h_m
+                        if not mem_hits:
+                            break
+                        local_hits = mem_hits
+
                     _encode_frame_list(frames, fps, sf, cfg=cfg, crf=crf)
                     dec = _read_all_frames(sf)
                     next_hits: dict[int, list[tuple[int, int, int, int]]] = {}
