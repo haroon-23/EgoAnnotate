@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,7 +18,17 @@ import torch.nn.functional as F
 from src.egoannotate.config import PrivacyConfig
 
 _NVENC_PROBED: bool | None = None
-_HAAR_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="privacy_haar")
+_HAAR_POOL: ThreadPoolExecutor | None = None
+_HAAR_POOL_PID: int | None = None
+
+
+def _get_haar_pool() -> ThreadPoolExecutor:
+    global _HAAR_POOL, _HAAR_POOL_PID
+    pid = os.getpid()
+    if _HAAR_POOL is None or _HAAR_POOL_PID != pid:
+        _HAAR_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="privacy_haar")
+        _HAAR_POOL_PID = pid
+    return _HAAR_POOL
 
 
 def probe_nvenc_available(ffmpeg_bin: str | None = None) -> bool:
@@ -336,13 +347,13 @@ def _detect_face_boxes_split(
             ]
 
         for cas in haar_frontals or []:
-            haar_futures.append(_HAAR_POOL.submit(_run_frontal, cas))
+            haar_futures.append(_get_haar_pool().submit(_run_frontal, cas))
         if haar_profile is not None:
             if isinstance(haar_profile, tuple):
-                haar_futures.append(_HAAR_POOL.submit(_run_profile_fwd, haar_profile[0]))
-                haar_futures.append(_HAAR_POOL.submit(_run_profile_flip, haar_profile[1]))
+                haar_futures.append(_get_haar_pool().submit(_run_profile_fwd, haar_profile[0]))
+                haar_futures.append(_get_haar_pool().submit(_run_profile_flip, haar_profile[1]))
             else:
-                haar_futures.append(_HAAR_POOL.submit(_run_profile_fwd, haar_profile))
+                haar_futures.append(_get_haar_pool().submit(_run_profile_fwd, haar_profile))
                 # Single-instance fallback runs sequentially on main thread after futures
 
     mp_boxes: list[tuple[int, int, int, int]] = []
@@ -493,7 +504,10 @@ def _read_all_frames(mp4_path: Path) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
     try:
         while True:
-            ok, fr = cap.read()
+            if src_idx == 0:
+                ok, fr = True, first_fr
+            else:
+                ok, fr = cap.read()
             if not ok or fr is None:
                 break
             frames.append(fr)
@@ -711,8 +725,11 @@ def export_sanitized_mp4(
     if not cap.isOpened():
         raise RuntimeError(f"Could not open source video: {src_video}")
 
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ok0, first_fr = cap.read()
+    if not ok0 or first_fr is None:
+        cap.release()
+        raise RuntimeError(f"Could not decode first frame from source video: {src_video}")
+    src_h, src_w = int(first_fr.shape[0]), int(first_fr.shape[1])
     w = max(2, src_w - (src_w % 2))
     h = max(2, src_h - (src_h % 2))
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)

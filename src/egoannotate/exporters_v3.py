@@ -532,8 +532,11 @@ def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 1
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return None
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 64)
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 36)
+    ok0, first_bgr = cap.read()
+    if not ok0 or first_bgr is None:
+        cap.release()
+        return None
+    h, w = int(first_bgr.shape[0]), int(first_bgr.shape[1])
     aspect = float(w) / max(float(h), 1.0)
     min_dim = max(16, int(target_h))
     dims = [
@@ -555,7 +558,10 @@ def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 1
     last_rgb: np.ndarray | None = None
     try:
         while idx < n_frames:
-            ok, bgr = cap.read()
+            if idx == 0:
+                ok, bgr = True, first_bgr
+            else:
+                ok, bgr = cap.read()
             if not ok or bgr is None:
                 break
             rgb = cv2.cvtColor(cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)

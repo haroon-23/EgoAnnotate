@@ -269,8 +269,11 @@ def render_full_qa_overlay_video(
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for QA overlay: {sanitized_video}")
 
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ok0, first_bgr = cap.read()
+    if not ok0 or first_bgr is None:
+        cap.release()
+        raise RuntimeError(f"Could not decode first frame for QA overlay: {sanitized_video}")
+    src_h, src_w = int(first_bgr.shape[0]), int(first_bgr.shape[1])
     w = max(2, src_w - (src_w % 2))
     h = max(2, src_h - (src_h % 2))
     fps = float(ir.video.processing_fps or cap.get(cv2.CAP_PROP_FPS) or 30.0)
@@ -304,7 +307,10 @@ def render_full_qa_overlay_video(
     written = 0
     try:
         while True:
-            ok, bgr = cap.read()
+            if written == 0:
+                ok, bgr = True, first_bgr
+            else:
+                ok, bgr = cap.read()
             if not ok or bgr is None:
                 break
             if bgr.shape[1] != w or bgr.shape[0] != h:

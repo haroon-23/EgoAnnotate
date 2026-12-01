@@ -1178,8 +1178,11 @@ def _render_distinct_deliverables(
     cap = cv2.VideoCapture(str(sanitized_mp4))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open sanitized training video: {sanitized_mp4}")
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ok0, first_bgr = cap.read()
+    if not ok0 or first_bgr is None:
+        cap.release()
+        raise RuntimeError(f"Could not decode first frame from sanitized training video: {sanitized_mp4}")
+    h, w = int(first_bgr.shape[0]), int(first_bgr.shape[1])
     fps = float(ir.video.processing_fps or cap.get(cv2.CAP_PROP_FPS) or 30.0)
     n_frames = len(ir.frames)
 
@@ -1221,7 +1224,10 @@ def _render_distinct_deliverables(
     fi = 0
     try:
         while True:
-            ok, raw_bgr = cap.read()
+            if fi == 0:
+                ok, raw_bgr = True, first_bgr
+            else:
+                ok, raw_bgr = cap.read()
             if not ok or raw_bgr is None:
                 break
             fr_idx = min(fi, max(0, n_frames - 1))
