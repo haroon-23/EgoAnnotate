@@ -248,6 +248,11 @@ class VideoStreamReader:
             else self.source_fps
         )
         self._sample_frames = self._read_evenly_spaced_samples(count=6)
+        if self._sample_frames:
+            dec_h, dec_w = self._sample_frames[0].shape[:2]
+            if dec_w > 0 and dec_h > 0:
+                self.probe["width"] = int(dec_w)
+                self.probe["height"] = int(dec_h)
         self.intrinsics = estimate_camera_intrinsics(
             width=int(self.probe["width"]),
             height=int(self.probe["height"]),

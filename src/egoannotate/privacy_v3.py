@@ -595,7 +595,7 @@ def _heal_surviving_hits(
 
                 for heal_it in range(6):
                     pad_it = 18 + heal_it * 6
-                    blend_it = min(0.96, 0.78 + heal_it * 0.04)
+                    blend_it = min(0.99, 0.78 + heal_it * 0.04)
                     for lfi, bxs in local_hits.items():
                         for delta in (-2, -1, 0, 1, 2):
                             idx = lfi + delta
@@ -902,8 +902,7 @@ def verify_and_heal_exported_video(
             sample_count=sample_count,
             include_dual_stride=include_dual_stride,
         )
-        max_sus_allowed = int(0.01 * max(g16_n, 1))
-        if g10_sharp == 0 and g16_conf == 0 and (not include_dual_stride or g16_sus_frames <= max_sus_allowed):
+        if g10_sharp == 0 and g16_conf == 0 and (not include_dual_stride or g16_sus_frames == 0):
             return 0, heal_passes
         if not hits:
             break
