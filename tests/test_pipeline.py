@@ -27,6 +27,7 @@ from src.pipeline import EgoAnnotatePipeline
 class TestPipelineIntegration(unittest.TestCase):
 
     def setUp(self):
+        self._orig_gemini_key = os.environ.get("GEMINI_API_KEY")
         # Create a temporary workspace for test inputs, configurations, and outputs
         self.temp_dir = tempfile.TemporaryDirectory()
         self.temp_path = Path(self.temp_dir.name)
@@ -109,6 +110,10 @@ class TestPipelineIntegration(unittest.TestCase):
             yaml.dump(self.config_data, f)
 
     def tearDown(self):
+        if self._orig_gemini_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = self._orig_gemini_key
         self.temp_dir.cleanup()
 
     @patch("src.hand_tracker.mp")

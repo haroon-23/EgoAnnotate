@@ -311,7 +311,7 @@ class OwlViTDetector(Detector2D):
             with torch.no_grad():
                 outputs = self._model(**inputs)
             target_sizes = torch.tensor([image_rgb.shape[:2]]).to(self._device)
-            results = self._processor.post_process_object_detection(
+            results = (getattr(self._processor, 'post_process_object_detection', None) or getattr(self._processor, 'post_process_grounded_object_detection', None) or self._processor.image_processor.post_process_object_detection)(
                 outputs,
                 threshold=self.config.confidence_threshold,
                 target_sizes=target_sizes,
