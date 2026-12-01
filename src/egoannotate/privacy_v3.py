@@ -733,6 +733,13 @@ def export_sanitized_mp4(
     w = max(2, src_w - (src_w % 2))
     h = max(2, src_h - (src_h % 2))
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    try:
+        from src.egoannotate.video_io import probe_video_ffprobe
+        _pr_fps = float(probe_video_ffprobe(src_video).get("fps") or 0.0)
+        if _pr_fps > 1.0:
+            src_fps = _pr_fps
+    except Exception:
+        pass
     do_resample = (
         target_fps is not None
         and target_fps > 1.0

@@ -234,7 +234,7 @@ class VideoStreamReader:
         self.probe = probe_video_ffprobe(self.video_path)
         self.sha256 = compute_file_sha256(self.video_path)
         self.source_fps = float(self.probe["fps"])
-        self.use_nvdec = bool(use_nvdec)
+        self.use_nvdec = bool(use_nvdec and (int(self.probe.get("rotation_deg", 0)) % 360 == 0))
         self._resample = bool(
             normalize_fps_cfr
             and target_fps is not None
