@@ -84,11 +84,21 @@ class EgoAnnotateV3Pipeline:
     def __init__(self, cfg: PipelineConfig | None = None, profile: str = "auto") -> None:
         self.cfg = cfg if cfg is not None else load_config(profile=profile)
 
+    def _stage1_config_sig(self) -> str:
+        import hashlib
+
+        cal = str(self.cfg.geometry.calibration_yaml or "")
+        raw = (
+            f"{self.cfg.perception.hand_backend}|{self.cfg.geometry.vo_backend}|"
+            f"{self.cfg.geometry.assumed_palm_width_m:.4f}|{cal}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+
     def _stage1_cache_path(self, video_sha256: str, target_fps_tag: str = "") -> Path:
         cache_dir = Path(self.cfg.runtime.cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
         suffix = f"_{target_fps_tag}" if target_fps_tag else ""
-        return cache_dir / f"stage1_{video_sha256[:16]}{suffix}.json"
+        return cache_dir / f"stage1_{video_sha256[:16]}{suffix}_{self._stage1_config_sig()}.json"
 
     def _load_stage1_cache(
         self,
@@ -96,16 +106,23 @@ class EgoAnnotateV3Pipeline:
         expected_total: int,
         target_fps_tag: str = "",
     ) -> tuple[list[FrameAnnotation], ScaleProvenance, list[list[float]]] | None:
+        cfg_sig = self._stage1_config_sig()
+        cache_dir = Path(self.cfg.runtime.cache_dir)
         candidates = [
             self._stage1_cache_path(video_sha256, target_fps_tag),
-            self._stage1_cache_path(video_sha256),
-            Path(self.cfg.runtime.cache_dir) / "phase1b_full_video_cache.json",
+            cache_dir / f"stage1_{video_sha256[:16]}_{target_fps_tag}.json" if target_fps_tag else cache_dir / f"stage1_{video_sha256[:16]}.json",
+            cache_dir / "phase1b_full_video_cache.json",
         ]
         for cp in candidates:
             if not cp.exists():
                 continue
             try:
                 raw = json.loads(cp.read_text(encoding="utf-8"))
+                cached_sig = raw.get("stage1_config_sig")
+                if cached_sig is not None and cached_sig != cfg_sig:
+                    continue
+                if cached_sig is None and self.cfg.perception.hand_backend != "mediapipe_hands":
+                    continue
                 total_cached = int(raw.get("total_frames", 0))
                 if raw.get("video_sha256") == video_sha256 and abs(total_cached - expected_total) <= 3:
                     frames = [FrameAnnotation.model_validate(f) for f in raw["frames"]]
@@ -702,6 +719,7 @@ class EgoAnnotateV3Pipeline:
                     json.dumps(
                         {
                             "video_sha256": reader.sha256,
+                            "stage1_config_sig": self._stage1_config_sig(),
                             "video_path": str(v_path),
                             "total_frames": len(frames),
                             "scale_provenance": scale_prov.model_dump(),

@@ -27,6 +27,14 @@ _PLUGIN_MODULES = (
 )
 
 
+_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+
+
+def _discover_videos(directory: Path, *, recursive: bool = True) -> list[Path]:
+    it = directory.rglob("*") if recursive else directory.glob("*")
+    return sorted(p for p in it if p.is_file() and p.suffix.lower() in _VIDEO_EXTS)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="egoannotate",
@@ -41,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--config", type=Path, default=None)
     p_run.add_argument("--tactile", type=Path, default=None, help="Optional hardware tactile CSV/HDF5 stream.")
     p_run.add_argument("--calibration", type=Path, default=None, help="Optional calibrated camera intrinsics YAML.")
+    p_run.add_argument("--consent-manifest", type=Path, default=None, help="DPDP/GDPR consent manifest JSON.")
     p_run.add_argument("--episode-id", default=None)
     p_run.add_argument("--no-qa", action="store_true")
 
@@ -121,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             external_tactile_path=args.tactile,
             calibration_yaml=args.calibration,
+            consent_manifest_path=args.consent_manifest,
             episode_id=args.episode_id,
             generate_qa_artifacts=not args.no_qa,
         )
@@ -129,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "batch":
         store = JobQueueStore(args.db)
-        mp4s = sorted(args.input_dir.glob("*.mp4"))
+        mp4s = _discover_videos(args.input_dir, recursive=False)
         enqueued = [store.enqueue(v, args.out / v.stem, profile=args.profile) for v in mp4s]
         if args.enqueue_only:
             print(json.dumps({"enqueued": enqueued}, indent=2))
@@ -142,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         import os as _os
         if args.consent_manifest is not None:
             _os.environ["EGOANNOTATE_CONSENT_MANIFEST"] = str(args.consent_manifest.resolve())
-        mp4s = sorted(args.input_dir.rglob("*.mp4"))
+        mp4s = _discover_videos(args.input_dir, recursive=True)
         orch = MultiGPUBatchOrchestrator(
             out_root=args.out,
             profile=args.profile,
@@ -163,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "ray-batch":
-        mp4s = sorted(args.input_dir.rglob("*.mp4"))
+        mp4s = _discover_videos(args.input_dir, recursive=True)
         ray_orch = RayStreamingOrchestrator(
             out_root=args.out,
             profile=args.profile,

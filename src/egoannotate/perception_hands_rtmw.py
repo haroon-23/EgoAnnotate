@@ -61,8 +61,6 @@ def _load_rtmw_wholebody_locked(device: str) -> Any:
             pass
 
     if device == "cuda":
-        if hasattr(ort, "preload_dlls"):
-            ort.preload_dlls()
         providers = ort.get_available_providers()
         if "CUDAExecutionProvider" not in providers:
             raise RuntimeError(
