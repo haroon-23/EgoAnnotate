@@ -504,10 +504,7 @@ def _read_all_frames(mp4_path: Path) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
     try:
         while True:
-            if src_idx == 0:
-                ok, fr = True, first_fr
-            else:
-                ok, fr = cap.read()
+            ok, fr = cap.read()
             if not ok or fr is None:
                 break
             frames.append(fr)
@@ -781,7 +778,10 @@ def export_sanitized_mp4(
 
     try:
         while True:
-            ok, fr = cap.read()
+            if src_idx == 0:
+                ok, fr = True, first_fr
+            else:
+                ok, fr = cap.read()
             if not ok or fr is None:
                 break
             if fr.shape[1] != w or fr.shape[0] != h:
