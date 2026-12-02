@@ -93,15 +93,16 @@ def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
     }
 
 
-def _array_stats(arr: np.ndarray) -> dict[str, list[float]]:
+def _array_stats(arr: np.ndarray) -> dict[str, Any]:
     if arr.size == 0:
-        return {"min": [], "max": [], "mean": [], "std": []}
+        return {"min": [], "max": [], "mean": [], "std": [], "count": [0]}
     f = arr.astype(np.float64)
     return {
         "min": [round(float(v), 6) for v in np.min(f, axis=0)],
         "max": [round(float(v), 6) for v in np.max(f, axis=0)],
         "mean": [round(float(v), 6) for v in np.mean(f, axis=0)],
         "std": [round(float(v), 6) for v in np.std(f, axis=0)],
+        "count": [int(f.shape[0])],
     }
 
 

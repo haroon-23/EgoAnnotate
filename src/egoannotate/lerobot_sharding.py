@@ -383,11 +383,12 @@ def pack_sharded_lerobot_v3(
             ego_feat["info"]["video.fps"] = dataset_fps
         (meta_dir / "info.json").write_text(json.dumps(info_out, indent=2), encoding="utf-8")
 
-        global_stats: dict[str, Any] = {"per_episode": per_episode_stats}
+        global_stats: dict[str, Any] = {}
         for skey, parts in stats_acc.items():
             if parts:
                 global_stats[skey] = _array_stats(np.concatenate(parts, axis=0))
         (meta_dir / "stats.json").write_text(json.dumps(global_stats, indent=2), encoding="utf-8")
+        (meta_dir / "episodes_stats.json").write_text(json.dumps(per_episode_stats, indent=2), encoding="utf-8")
 
         first_mod = next((d / "lerobot_v3" / "meta" / "modality.json" for d in episode_dirs if (d / "lerobot_v3" / "meta" / "modality.json").exists()), None)
         if first_mod is not None:

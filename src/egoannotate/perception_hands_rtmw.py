@@ -376,9 +376,10 @@ class RTMWWholeBodyHandTracker:
                         ]
                     else:
                         active_box = [0.0, 0.0, float(w_im), float(h_im)]
-                    self._rtmw_cached_bbox = active_box
+                    self._rtmw_cached_bbox: list[float] | None = active_box
                 else:
-                    active_box = cached_box
+                    assert cached_box is not None
+                    active_box = list(cached_box)
                 try:
                     kpts, scores = wb.pose_model(bgr, bboxes=[active_box])
                 except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):

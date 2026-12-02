@@ -282,7 +282,7 @@ def _apply_chirality_swap_guard(
         if lx is not None and rx is not None and prev_l_x is not None and prev_r_x is not None:
             d_keep = abs(lx - prev_l_x) + abs(rx - prev_r_x)
             d_swap = abs(lx - prev_r_x) + abs(rx - prev_l_x)
-            if d_swap + 0.08 < d_keep:
+            if d_swap + 0.08 < d_keep and lh is not None and rh is not None:
                 lh_copy = dict(rh)
                 rh_copy = dict(lh)
                 lh_copy["handedness"] = "Left"
@@ -333,12 +333,12 @@ def _normalize_segments_for_gates(
         )
 
     merged: list[dict[str, Any]] = []
-    for seg in raw_segs:
-        dur = seg["end_s"] - seg["start_s"]
+    for seg_d in raw_segs:
+        dur = seg_d["end_s"] - seg_d["start_s"]
         if merged and dur < min_segment_sec:
-            merged[-1]["end_s"] = max(merged[-1]["end_s"], seg["end_s"])
+            merged[-1]["end_s"] = max(merged[-1]["end_s"], seg_d["end_s"])
         else:
-            merged.append(dict(seg))
+            merged.append(dict(seg_d))
 
     # Handle case where the very first segment was shorter than min_segment_sec
     if len(merged) >= 2 and (merged[0]["end_s"] - merged[0]["start_s"]) < min_segment_sec:
@@ -346,9 +346,9 @@ def _normalize_segments_for_gates(
         merged.pop(0)
 
     out: list[dict[str, Any]] = []
-    for idx, seg in enumerate(merged):
-        s0 = round(float(seg["start_s"]), 4)
-        s1 = round(float(seg["end_s"]), 4)
+    for idx, seg_d in enumerate(merged):
+        s0 = round(float(seg_d["start_s"]), 4)
+        s1 = round(float(seg_d["end_s"]), 4)
         out.append(
             {
                 "index": idx,
@@ -357,10 +357,10 @@ def _normalize_segments_for_gates(
                 "start_time": s0,
                 "end_time": s1,
                 "duration_s": round(max(0.0, s1 - s0), 4),
-                "action": seg["action"],
-                "caption": seg["caption"],
-                "description": seg["description"],
-                "caption_source": seg["caption_source"],
+                "action": seg_d["action"],
+                "caption": seg_d["caption"],
+                "description": seg_d["description"],
+                "caption_source": seg_d["caption_source"],
             }
         )
     return out
@@ -929,9 +929,9 @@ def prepare_annotations_and_retargeting(
     either_cnt = 0
     eval_frames: list[dict[str, Any]] = []
 
-    for fr in ann_frames:
-        lh = fr["left_hand"]
-        rh = fr["right_hand"]
+    for fr_d in ann_frames:
+        lh = fr_d["left_hand"]
+        rh = fr_d["right_hand"]
         has_l = lh is not None
         has_r = rh is not None
         if has_l:
@@ -958,7 +958,7 @@ def prepare_annotations_and_retargeting(
                     "side": "Left",
                     "valid": True,
                     "wrist_xy_norm": [lh["landmarks"][0]["x"], lh["landmarks"][0]["y"]],
-                    "contact": bool(fr["contact_left"]),
+                    "contact": bool(fr_d["contact_left"]),
                 }
             )
         if rh and rh.get("landmarks"):
@@ -967,10 +967,10 @@ def prepare_annotations_and_retargeting(
                     "side": "Right",
                     "valid": True,
                     "wrist_xy_norm": [rh["landmarks"][0]["x"], rh["landmarks"][0]["y"]],
-                    "contact": bool(fr["contact_right"]),
+                    "contact": bool(fr_d["contact_right"]),
                 }
             )
-        eval_frames.append({"frame_idx": fr["frame_idx"], "hands": ev_hands})
+        eval_frames.append({"frame_idx": fr_d["frame_idx"], "hands": ev_hands})
 
     hand_stats = {
         "frames": len(ann_frames),

@@ -215,7 +215,7 @@ def _apply_redaction(
         kf = max(15, (int(round(sig_f * 3.0)) | 1))
         blurred = cv2.GaussianBlur(roi, (kf, kf), sigmaX=sig_f, sigmaY=sig_f).astype(np.float32)
 
-    mask = np.zeros((rh, rw), dtype=np.float32)
+    mask: np.ndarray = np.zeros((rh, rw), dtype=np.float32)
     bx0, by0 = max(0, box[0] - x0), max(0, box[1] - y0)
     bx1, by1 = min(rw, box[2] - x0), min(rh, box[3] - y0)
     mask[by0:by1, bx0:bx1] = 1.0
@@ -262,7 +262,7 @@ def _detect_text_boxes_ppocr(
 
 
 def _load_haar_cascades() -> tuple[list[Any], tuple[Any, Any] | None]:
-    haar_dir = Path(getattr(cv2.data, "haarcascades", ""))
+    haar_dir = Path(getattr(getattr(cv2, "data", None), "haarcascades", ""))
     frontals: list[Any] = []
     for name in ("haarcascade_frontalface_default.xml",):
         p = haar_dir / name
