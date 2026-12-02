@@ -145,9 +145,18 @@ def pack_sharded_lerobot_v3(
                 continue
 
             ep_info = json.loads(info_src.read_text(encoding="utf-8"))
+            ep_fps = float(ep_info.get("fps") or rep.get("video", {}).get("processing_fps") or 30.0)
             if base_info is None:
                 base_info = ep_info
-                dataset_fps = float(ep_info.get("fps") or rep.get("video", {}).get("processing_fps") or 30.0)
+                dataset_fps = ep_fps
+            elif abs(ep_fps - dataset_fps) / max(dataset_fps, 1e-6) > 0.02:
+                skipped.append(
+                    {
+                        "dir": str(ep_dir),
+                        "reason": f"fps_mismatch_with_dataset_fps:{ep_fps:.4f}_vs_{dataset_fps:.4f}",
+                    }
+                )
+                continue
             tbl = pq.read_table(pq_src)
             ep_len = tbl.num_rows
             if ep_len == 0:
@@ -222,6 +231,9 @@ def pack_sharded_lerobot_v3(
                     new_cols[cname] = tbl[cname]
 
             ep_stat_entry: dict[str, Any] = {"episode_index": ep_idx, "episode_id": rep["episode_id"]}
+            for cname_s in tbl.column_names:
+                if cname_s.startswith("retargeted.") and cname_s not in stats_acc:
+                    stats_acc[cname_s] = []
             for skey, acc_list in stats_acc.items():
                 if skey in tbl.column_names:
                     arr = np.asarray(tbl[skey].to_pylist(), dtype=np.float32)

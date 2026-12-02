@@ -145,10 +145,18 @@ class EgoAnnotateV3Pipeline:
             return out
         total_src = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
         try:
+            cur_pos = 0
             for fi in sorted(set(frame_indices)):
                 src_fi = max(0, min(total_src - 1, round(float(fi) * fps_ratio)))
-                cap.set(cv2.CAP_PROP_POS_FRAMES, src_fi)
+                delta = src_fi - cur_pos
+                if 0 <= delta <= 60:
+                    for _ in range(delta):
+                        if not cap.grab():
+                            break
+                else:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, src_fi)
                 ok, bgr = cap.read()
+                cur_pos = src_fi + 1
                 if ok and bgr is not None:
                     out[int(fi)] = bgr
         finally:
@@ -594,7 +602,7 @@ class EgoAnnotateV3Pipeline:
         else:
             expected_total = int(reader.probe["nb_frames"])
         dt_s = 1.0 / max(float(reader.processing_fps), 1.0)
-        fps_tag = f"fps{round(reader.processing_fps)}"
+        fps_tag = f"fps{reader.processing_fps:.3f}"
 
         stage_timings: dict[str, float] = {}
         t1 = time.perf_counter()

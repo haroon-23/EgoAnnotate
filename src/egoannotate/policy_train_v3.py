@@ -13,13 +13,33 @@ from torch.utils.data import DataLoader, Dataset
 
 
 class LeRobotV3ChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
-    """Loads exported LeRobot v3 Parquet (state + tactile -> action chunk) for direct policy training."""
+    """Loads exported LeRobot v3 Parquet shard(s) with episode-boundary-safe action chunks."""
 
-    def __init__(self, parquet_path: Path, chunk_size: int = 8) -> None:
-        table = pq.read_table(parquet_path)
-        self.state = np.asarray(table["observation.state"].to_pylist(), dtype=np.float32)
-        self.tactile = np.asarray(table["observation.tactile"].to_pylist(), dtype=np.float32)
-        self.action = np.asarray(table["action"].to_pylist(), dtype=np.float32)
+    def __init__(self, parquet_path: Path | list[Path], chunk_size: int = 8) -> None:
+        if isinstance(parquet_path, list):
+            paths = sorted(Path(p) for p in parquet_path)
+        else:
+            p0 = Path(parquet_path)
+            paths = sorted(p0.rglob("*.parquet")) if p0.is_dir() else [p0]
+        if not paths:
+            raise FileNotFoundError(f"No Parquet shards found at: {parquet_path}")
+
+        states, tactiles, actions, ep_ids = [], [], [], []
+        for pf in paths:
+            table = pq.read_table(pf)
+            states.append(np.asarray(table["observation.state"].to_pylist(), dtype=np.float32))
+            tactiles.append(np.asarray(table["observation.tactile"].to_pylist(), dtype=np.float32))
+            actions.append(np.asarray(table["action"].to_pylist(), dtype=np.float32))
+            if "episode_index" in table.column_names:
+                ep_ids.append(np.asarray(table["episode_index"].to_pylist(), dtype=np.int64))
+            else:
+                ep_ids.append(np.zeros(table.num_rows, dtype=np.int64))
+
+        self.parquet_paths = paths
+        self.state = np.concatenate(states, axis=0)
+        self.tactile = np.concatenate(tactiles, axis=0)
+        self.action = np.concatenate(actions, axis=0)
+        self.episode_index = np.concatenate(ep_ids, axis=0)
         self.chunk_size = int(chunk_size)
 
         self.obs = np.concatenate([self.state, self.tactile], axis=1)
@@ -30,14 +50,30 @@ class LeRobotV3ChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 
         self.obs_norm = ((self.obs - self.obs_mean) / self.obs_std).astype(np.float32)
         self.act_norm = ((self.action - self.act_mean) / self.act_std).astype(np.float32)
-        self.valid_len = max(1, len(self.obs_norm) - self.chunk_size)
+
+        # Restrict chunk start indices so chunks never cross episode boundaries
+        n_total = len(self.obs_norm)
+        valid_starts: list[int] = []
+        if n_total >= self.chunk_size:
+            for i in range(n_total - self.chunk_size + 1):
+                if self.episode_index[i] == self.episode_index[i + self.chunk_size - 1]:
+                    valid_starts.append(i)
+        if not valid_starts and n_total > 0:
+            valid_starts = [0]
+        self.valid_starts = valid_starts
+        self.valid_len = len(self.valid_starts)
 
     def __len__(self) -> int:
         return self.valid_len
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        obs_t = torch.from_numpy(self.obs_norm[idx])
-        act_chunk = torch.from_numpy(self.act_norm[idx : idx + self.chunk_size])
+        start = self.valid_starts[idx]
+        obs_t = torch.from_numpy(self.obs_norm[start])
+        chunk = self.act_norm[start : start + self.chunk_size]
+        if chunk.shape[0] < self.chunk_size:
+            pad = np.repeat(chunk[-1:], self.chunk_size - chunk.shape[0], axis=0)
+            chunk = np.concatenate([chunk, pad], axis=0)
+        act_chunk = torch.from_numpy(chunk)
         return obs_t, act_chunk
 
 
@@ -72,12 +108,13 @@ def run_policy_training_smoke(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Train ActionChunkPolicyNet on exported LeRobot v3 data and verify real loss convergence."""
-    parquet_path = lerobot_dir / "data" / "chunk-000" / "file-000.parquet"
-    if not parquet_path.exists():
-        raise FileNotFoundError(f"LeRobot v3 parquet not found: {parquet_path}")
+    parquet_files = sorted((lerobot_dir / "data").rglob("*.parquet"))
+    if not parquet_files:
+        raise FileNotFoundError(f"LeRobot v3 parquet not found under: {lerobot_dir / 'data'}")
+    parquet_path = parquet_files[0]
 
     torch.manual_seed(seed)
-    ds = LeRobotV3ChunkDataset(parquet_path, chunk_size=chunk_size)
+    ds = LeRobotV3ChunkDataset(parquet_files, chunk_size=chunk_size)
     loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=True)
 
     obs_dim = ds.obs_norm.shape[1]

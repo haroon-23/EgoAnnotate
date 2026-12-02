@@ -333,6 +333,10 @@ def export_lerobot_v3(
         "observation.tactile": _array_stats(arrays["observation.tactile"]),
         "observation.camera_pose_world": _array_stats(arrays["observation.camera_pose_world"]),
     }
+    for emb_name, emb_traj in sorted(retargeted.items()):
+        if emb_traj.qpos.ndim == 2 and emb_traj.qpos.shape[0] == n and emb_traj.qpos.shape[1] > 0:
+            stats_json[f"retargeted.{emb_name}.qpos"] = _array_stats(emb_traj.qpos.astype(np.float32))
+            stats_json[f"retargeted.{emb_name}.action"] = _array_stats(emb_traj.actions.astype(np.float32))
     (meta_dir / "stats.json").write_text(json.dumps(stats_json, indent=2), encoding="utf-8")
 
     (meta_dir / "tasks.jsonl").unlink(missing_ok=True)

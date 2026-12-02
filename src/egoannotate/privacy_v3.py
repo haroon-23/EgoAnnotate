@@ -562,6 +562,13 @@ def _heal_surviving_hits(
         return 0
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     cap.release()
+    try:
+        from src.egoannotate.video_io import probe_video_ffprobe
+        _pr_fps = float(probe_video_ffprobe(mp4_path).get("fps") or 0.0)
+        if _pr_fps > 1.0:
+            fps = _pr_fps
+    except Exception:
+        pass
 
     verify_det = mp.solutions.face_detection.FaceDetection(
         model_selection=1,
