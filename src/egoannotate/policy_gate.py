@@ -9,9 +9,35 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.egoannotate.policy_train_v3 import run_policy_training_smoke
+
+
+
+def _pg_col_to_np(col: pa.ChunkedArray | pa.Array, dtype: Any) -> np.ndarray:
+    arr_pa = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
+    n = len(arr_pa)
+    if n == 0:
+        return np.empty((0,), dtype=dtype)
+    if pa.types.is_list(arr_pa.type) or pa.types.is_large_list(arr_pa.type):
+        try:
+            offs = arr_pa.offsets.to_numpy(zero_copy_only=False)
+            if offs.size == n + 1 and int(offs[0]) == 0:
+                widths = np.diff(offs)
+                if widths.size > 0 and int(widths[0]) > 0 and bool(np.all(widths == widths[0])):
+                    vals = arr_pa.values.to_numpy(zero_copy_only=False)
+                    if int(offs[-1]) == len(vals):
+                        return np.asarray(vals.reshape(n, int(widths[0])), dtype=dtype)
+        except (ValueError, TypeError, pa.ArrowInvalid):
+            pass
+    elif not pa.types.is_nested(arr_pa.type):
+        try:
+            return np.asarray(arr_pa.to_numpy(zero_copy_only=False), dtype=dtype)
+        except (ValueError, TypeError, pa.ArrowInvalid):
+            pass
+    return np.asarray(arr_pa.to_pylist(), dtype=dtype)
 
 
 def _probe_mp4_stream(mp4_path: Path) -> dict[str, Any]:
@@ -100,14 +126,14 @@ def validate_lerobot_v3_dataset(
         ):
             if col_name not in table.column_names:
                 continue
-            arr = np.asarray(table[col_name].to_pylist(), dtype=np.float64)
+            arr = _pg_col_to_np(table[col_name], np.float64)
             if not np.all(np.isfinite(arr)):
                 nan_columns.append(col_name)
 
-        ep_ids = np.asarray(table["episode_index"].to_pylist(), dtype=np.int64)
-        ts_all = np.asarray(table["timestamp"].to_pylist(), dtype=np.float64)
-        state_all = np.asarray(table["observation.state"].to_pylist(), dtype=np.float32)
-        act_all = np.asarray(table["action"].to_pylist(), dtype=np.float32)
+        ep_ids = _pg_col_to_np(table["episode_index"], np.int64)
+        ts_all = _pg_col_to_np(table["timestamp"], np.float64)
+        state_all = _pg_col_to_np(table["observation.state"], np.float32)
+        act_all = _pg_col_to_np(table["action"], np.float32)
 
         for ep in np.unique(ep_ids):
             mask = ep_ids == ep

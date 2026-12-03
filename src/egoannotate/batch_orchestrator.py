@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import multiprocessing as mp
@@ -45,6 +46,42 @@ _RECOVERABLE_WORKER_ERRORS = (
 )
 
 
+
+def assign_unique_episode_ids(
+    video_paths: list[Path],
+    manifest_ids: dict[Path, str] | None = None,
+) -> dict[Path, str]:
+    """Keep exact vp.stem when unique; disambiguate colliding nested filenames with _{hash8}."""
+    stem_counts: dict[str, int] = {}
+    for vp in video_paths:
+        stem_counts[vp.stem] = stem_counts.get(vp.stem, 0) + 1
+    out: dict[Path, str] = {}
+    used: set[str] = set()
+    for vp in video_paths:
+        if stem_counts.get(vp.stem, 0) <= 1 and vp.stem not in used:
+            ep_id = vp.stem
+        else:
+            mid = (manifest_ids or {}).get(vp)
+            if mid:
+                suffix = mid[:8]
+            else:
+                suffix = hashlib.sha256(str(vp.resolve()).encode("utf-8")).hexdigest()[:8]
+            ep_id = f"{vp.stem}_{suffix}"
+            n_dup = 1
+            while ep_id in used:
+                ep_id = f"{vp.stem}_{suffix}_{n_dup}"
+                n_dup += 1
+        used.add(ep_id)
+        out[vp] = ep_id
+    return out
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def compute_video_manifest_id(video_path: Path) -> str:
     """Compute deterministic sha256 manifest ID for a video file."""
     h = hashlib.sha256()
@@ -79,6 +116,8 @@ class BatchStateLedger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -214,8 +253,19 @@ class DeadLetterQueue:
             "error": str(error),
             "trace_tail": str(trace_tail)[-1200:],
         }
+        line = json.dumps(entry) + "\n"
         with self.dlq_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    fh.write(line)
+                    fh.flush()
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except ImportError:
+                fh.write(line)
+                fh.flush()
 
 
 @dataclass(frozen=True)
@@ -356,6 +406,10 @@ def _gpu_worker_loop(
                     result_queue.put((item.episode_id, summary))
                     reported_ids.add(item.episode_id)
                     completed = True
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    if idx % 25 == 0:
+                        gc.collect()
                     break
                 except _RECOVERABLE_WORKER_ERRORS as exc:
                     last_exc = f"{type(exc).__name__}: {exc}"
@@ -430,10 +484,12 @@ class MultiGPUBatchOrchestrator:
 
     def run_videos(self, video_paths: list[Path]) -> dict[str, Any]:
         ordered = sorted(video_paths, key=lambda p: p.stat().st_size, reverse=True)
+        mids = {vp: compute_video_manifest_id(vp) for vp in ordered}
+        ep_ids = assign_unique_episode_ids(ordered, manifest_ids=mids)
         work_items: list[BatchWorkItem] = []
         for vp in ordered:
-            ep_id = vp.stem
-            mid = compute_video_manifest_id(vp)
+            ep_id = ep_ids[vp]
+            mid = mids[vp]
             ep_out = self.out_root / ep_id
             self.ledger.register_video(mid, ep_id, vp, ep_out)
             work_items.append(
@@ -490,15 +546,16 @@ class MultiGPUBatchOrchestrator:
 
             expected = len(work_items)
             received = 0
+            last_flush_t = time.monotonic()
             while received < expected:
                 try:
                     ep_id, summary = result_q.get(timeout=5.0)
                     results[ep_id] = summary
                     received += 1
-                    self.summary_path.write_text(
-                        json.dumps(dict(sorted(results.items())), indent=2),
-                        encoding="utf-8",
-                    )
+                    now_m = time.monotonic()
+                    if received == expected or (received % 25 == 0) or (now_m - last_flush_t >= 5.0):
+                        _atomic_write_json(self.summary_path, dict(sorted(results.items())))
+                        last_flush_t = now_m
                 except queue.Empty:
                     if not any(p.is_alive() for p in procs):
                         while True:
@@ -532,5 +589,5 @@ class MultiGPUBatchOrchestrator:
                 }
 
         ordered_results = dict(sorted(results.items()))
-        self.summary_path.write_text(json.dumps(ordered_results, indent=2), encoding="utf-8")
+        _atomic_write_json(self.summary_path, ordered_results)
         return ordered_results

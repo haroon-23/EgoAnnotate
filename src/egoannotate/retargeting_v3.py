@@ -184,10 +184,32 @@ def parse_mjcf_kinematic_chains(mjcf_path: Path) -> tuple[list[KinematicJoint], 
     return all_joints, chains
 
 
+_CHAIN_CACHE: dict[tuple[str, int], tuple[list[KinematicJoint], dict[str, list[KinematicJoint]]]] = {}
+_YAML_SPEC_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def _load_embodiment_yaml_cached(yaml_path: Path) -> dict[str, Any]:
+    rp = yaml_path.resolve()
+    key = (str(rp), int(rp.stat().st_mtime_ns))
+    cached = _YAML_SPEC_CACHE.get(key)
+    if cached is None:
+        cached = yaml.safe_load(rp.read_text(encoding="utf-8")) or {}
+        _YAML_SPEC_CACHE[key] = cached
+    return dict(cached)
+
+
 def load_kinematic_chains(model_path: Path) -> tuple[list[KinematicJoint], dict[str, list[KinematicJoint]]]:
-    if model_path.suffix.lower() == ".xml":
-        return parse_mjcf_kinematic_chains(model_path)
-    return parse_urdf_kinematic_chains(model_path)
+    rp = model_path.resolve()
+    key = (str(rp), int(rp.stat().st_mtime_ns))
+    cached = _CHAIN_CACHE.get(key)
+    if cached is None:
+        cached = (
+            parse_mjcf_kinematic_chains(rp)
+            if rp.suffix.lower() == ".xml"
+            else parse_urdf_kinematic_chains(rp)
+        )
+        _CHAIN_CACHE[key] = cached
+    return cached[0], dict(cached[1])
 
 
 def _select_arm_chain(chains: dict[str, list[KinematicJoint]], ee_spec: str) -> list[KinematicJoint]:
@@ -499,7 +521,7 @@ def retarget_embodiment_from_yaml(
     cfg: RetargetingConfig,
 ) -> EmbodimentTrajectory:
     """Retarget an episode purely from a declarative YAML + URDF/MJCF config (zero code edits per robot)."""
-    spec: dict[str, Any] = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    spec: dict[str, Any] = _load_embodiment_yaml_cached(yaml_path)
     name = str(spec.get("name", yaml_path.stem))
     emb_class = str(spec.get("embodiment_class", "custom"))
     n_frames = len(frames)

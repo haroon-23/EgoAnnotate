@@ -22,6 +22,60 @@ _HAAR_POOL: ThreadPoolExecutor | None = None
 _HAAR_POOL_PID: int | None = None
 
 
+import atexit
+import threading
+
+_PRIV_TLS = threading.local()
+_PRIV_OPEN_DETECTORS: list[Any] = []
+_PRIV_OPEN_LOCK = threading.Lock()
+
+
+def _close_cached_privacy_detectors() -> None:
+    with _PRIV_OPEN_LOCK:
+        for det in _PRIV_OPEN_DETECTORS:
+            try:
+                det.close()
+            except Exception:
+                pass
+        _PRIV_OPEN_DETECTORS.clear()
+
+
+atexit.register(_close_cached_privacy_detectors)
+
+
+def _get_cached_face_detector(model_selection: int = 1, min_detection_confidence: float = 0.45) -> Any:
+    """Return a fork- and thread-safe cached MediaPipe FaceDetection instance (stateless BlazeFace)."""
+    pid = os.getpid()
+    if getattr(_PRIV_TLS, "pid", None) != pid:
+        _PRIV_TLS.pid = pid
+        _PRIV_TLS.face_dets = {}
+        _PRIV_TLS.haar = None
+    key = (int(model_selection), round(float(min_detection_confidence), 3))
+    dets: dict[tuple[int, float], Any] = _PRIV_TLS.face_dets
+    det = dets.get(key)
+    if det is None:
+        det = mp.solutions.face_detection.FaceDetection(
+            model_selection=key[0],
+            min_detection_confidence=key[1],
+        )
+        dets[key] = det
+        with _PRIV_OPEN_LOCK:
+            _PRIV_OPEN_DETECTORS.append(det)
+    return det
+
+
+def _get_cached_haar_cascades() -> tuple[list[Any], tuple[Any, Any] | None]:
+    """Return fork- and thread-safe cached Haar cascade classifiers."""
+    pid = os.getpid()
+    if getattr(_PRIV_TLS, "pid", None) != pid:
+        _PRIV_TLS.pid = pid
+        _PRIV_TLS.face_dets = {}
+        _PRIV_TLS.haar = None
+    if _PRIV_TLS.haar is None:
+        _PRIV_TLS.haar = _load_haar_cascades()
+    return _PRIV_TLS.haar
+
+
 def _get_haar_pool() -> ThreadPoolExecutor:
     global _HAAR_POOL, _HAAR_POOL_PID
     pid = os.getpid()
@@ -432,19 +486,24 @@ def _audit_video_privacy_hits(
         g16_set = set(g16_idxs)
     target_idxs = sorted(g10_set | g16_set)
 
-    det = mp.solutions.face_detection.FaceDetection(
-        model_selection=1,
-        min_detection_confidence=0.45,
-    )
-    haar_frontals, haar_profile = _load_haar_cascades() if include_dual_stride else ([], None)
+    det = _get_cached_face_detector(model_selection=1, min_detection_confidence=0.45)
+    haar_frontals, haar_profile = _get_cached_haar_cascades() if include_dual_stride else ([], None)
     hits: dict[int, list[tuple[int, int, int, int]]] = {}
     g10_sharp = 0
     g16_confirmed = 0
     g16_suspect_frames = 0
     try:
+        cur_pos = 0
         for cur in target_idxs:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(cur))
+            delta = int(cur) - cur_pos
+            if 0 <= delta <= 45:
+                for _ in range(delta):
+                    if not cap.grab():
+                        break
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(cur))
             ok, bgr = cap.read()
+            cur_pos = int(cur) + 1
             if True:
                 if ok and bgr is not None:
                     in_g10 = cur in g10_set
@@ -479,7 +538,6 @@ def _audit_video_privacy_hits(
                         hits[cur] = frame_hits
     finally:
         cap.release()
-        det.close()
     return hits, g10_sharp, g16_confirmed, g16_suspect_frames, len(g16_set)
 
 
@@ -570,11 +628,8 @@ def _heal_surviving_hits(
     except Exception:
         pass
 
-    verify_det = mp.solutions.face_detection.FaceDetection(
-        model_selection=1,
-        min_detection_confidence=0.45,
-    )
-    haar_frontals, haar_profile = _load_haar_cascades() if include_dual_stride else ([], None)
+    verify_det = _get_cached_face_detector(model_selection=1, min_detection_confidence=0.45)
+    haar_frontals, haar_profile = _get_cached_haar_cascades() if include_dual_stride else ([], None)
     unresolved = 0
 
     try:
@@ -705,7 +760,7 @@ def _heal_surviving_hits(
                 raise RuntimeError(f"ffmpeg CFR remux failed: {r_mux.stderr[-400:]}")
             healed_mp4.replace(mp4_path)
     finally:
-        verify_det.close()
+        pass
 
     return unresolved
 
@@ -757,10 +812,7 @@ def export_sanitized_mp4(
     assert proc.stdin is not None
 
     face_det = (
-        mp.solutions.face_detection.FaceDetection(
-            model_selection=1,
-            min_detection_confidence=0.35,
-        )
+        _get_cached_face_detector(model_selection=1, min_detection_confidence=0.35)
         if cfg.enable_face_blur
         else None
     )
@@ -878,8 +930,7 @@ def export_sanitized_mp4(
         cap.release()
         proc.stdin.close()
         rc = proc.wait()
-        if face_det is not None:
-            face_det.close()
+
 
     if rc != 0:
         raise RuntimeError(f"ffmpeg failed with exit code {rc} exporting {dst_video}")
@@ -995,18 +1046,12 @@ def redact_frames_for_vlm(
     """Return face-redacted copies of sampled keyframes before sending to any local or remote VLM."""
     if not enable_face_blur or not frames_bgr:
         return list(frames_bgr)
-    det = mp.solutions.face_detection.FaceDetection(
-        model_selection=1,
-        min_detection_confidence=0.35,
-    )
+    det = _get_cached_face_detector(model_selection=1, min_detection_confidence=0.35)
     out: list[np.ndarray] = []
-    try:
-        for bgr in frames_bgr:
-            img = bgr.copy()
-            mp_b, _ = _detect_face_boxes_split(img, det, [], None, also_fullres_mp=True)
-            for bx in mp_b:
-                _apply_redaction(img, bx, sigma=32.0, pad=16, mean_blend=0.75)
-            out.append(img)
-    finally:
-        det.close()
+    for bgr in frames_bgr:
+        img = bgr.copy()
+        mp_b, _ = _detect_face_boxes_split(img, det, [], None, also_fullres_mp=True)
+        for bx in mp_b:
+            _apply_redaction(img, bx, sigma=32.0, pad=16, mean_blend=0.75)
+        out.append(img)
     return out

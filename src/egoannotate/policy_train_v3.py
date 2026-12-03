@@ -6,10 +6,36 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+
+
+
+def _pt_col_to_np(col: pa.ChunkedArray | pa.Array, dtype: Any) -> np.ndarray:
+    arr_pa = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
+    n = len(arr_pa)
+    if n == 0:
+        return np.empty((0,), dtype=dtype)
+    if pa.types.is_list(arr_pa.type) or pa.types.is_large_list(arr_pa.type):
+        try:
+            offs = arr_pa.offsets.to_numpy(zero_copy_only=False)
+            if offs.size == n + 1 and int(offs[0]) == 0:
+                widths = np.diff(offs)
+                if widths.size > 0 and int(widths[0]) > 0 and bool(np.all(widths == widths[0])):
+                    vals = arr_pa.values.to_numpy(zero_copy_only=False)
+                    if int(offs[-1]) == len(vals):
+                        return np.asarray(vals.reshape(n, int(widths[0])), dtype=dtype)
+        except (ValueError, TypeError, pa.ArrowInvalid):
+            pass
+    elif not pa.types.is_nested(arr_pa.type):
+        try:
+            return np.asarray(arr_pa.to_numpy(zero_copy_only=False), dtype=dtype)
+        except (ValueError, TypeError, pa.ArrowInvalid):
+            pass
+    return np.asarray(arr_pa.to_pylist(), dtype=dtype)
 
 
 class LeRobotV3ChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
@@ -27,11 +53,11 @@ class LeRobotV3ChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         states, tactiles, actions, ep_ids = [], [], [], []
         for pf in paths:
             table = pq.read_table(pf)
-            states.append(np.asarray(table["observation.state"].to_pylist(), dtype=np.float32))
-            tactiles.append(np.asarray(table["observation.tactile"].to_pylist(), dtype=np.float32))
-            actions.append(np.asarray(table["action"].to_pylist(), dtype=np.float32))
+            states.append(_pt_col_to_np(table["observation.state"], np.float32))
+            tactiles.append(_pt_col_to_np(table["observation.tactile"], np.float32))
+            actions.append(_pt_col_to_np(table["action"], np.float32))
             if "episode_index" in table.column_names:
-                ep_ids.append(np.asarray(table["episode_index"].to_pylist(), dtype=np.int64))
+                ep_ids.append(_pt_col_to_np(table["episode_index"], np.int64))
             else:
                 ep_ids.append(np.zeros(table.num_rows, dtype=np.int64))
 
@@ -51,13 +77,12 @@ class LeRobotV3ChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.obs_norm = ((self.obs - self.obs_mean) / self.obs_std).astype(np.float32)
         self.act_norm = ((self.action - self.act_mean) / self.act_std).astype(np.float32)
 
-        # Restrict chunk start indices so chunks never cross episode boundaries
+        # Restrict chunk start indices so chunks never cross episode boundaries (vectorized)
         n_total = len(self.obs_norm)
         valid_starts: list[int] = []
         if n_total >= self.chunk_size:
-            for i in range(n_total - self.chunk_size + 1):
-                if self.episode_index[i] == self.episode_index[i + self.chunk_size - 1]:
-                    valid_starts.append(i)
+            same_ep = self.episode_index[: n_total - self.chunk_size + 1] == self.episode_index[self.chunk_size - 1 :]
+            valid_starts = np.flatnonzero(same_ep).tolist()
         if not valid_starts and n_total > 0:
             valid_starts = [0]
         self.valid_starts = valid_starts
@@ -106,15 +131,21 @@ def run_policy_training_smoke(
     batch_size: int = 64,
     lr: float = 2e-3,
     seed: int = 42,
+    max_shards: int = 8,
 ) -> dict[str, Any]:
     """Train ActionChunkPolicyNet on exported LeRobot v3 data and verify real loss convergence."""
     parquet_files = sorted((lerobot_dir / "data").rglob("*.parquet"))
     if not parquet_files:
         raise FileNotFoundError(f"LeRobot v3 parquet not found under: {lerobot_dir / 'data'}")
-    parquet_path = parquet_files[0]
+    if max_shards > 0 and len(parquet_files) > max_shards:
+        pick = np.linspace(0, len(parquet_files) - 1, max_shards, dtype=int)
+        selected_shards = [parquet_files[int(i)] for i in sorted(set(pick.tolist()))]
+    else:
+        selected_shards = parquet_files
+    parquet_path = selected_shards[0]
 
     torch.manual_seed(seed)
-    ds = LeRobotV3ChunkDataset(parquet_files, chunk_size=chunk_size)
+    ds = LeRobotV3ChunkDataset(selected_shards, chunk_size=chunk_size)
     loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=True)
 
     obs_dim = ds.obs_norm.shape[1]

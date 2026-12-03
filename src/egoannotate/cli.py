@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = orch.run_videos(mp4s)
         payload: dict[str, object] = {"episodes": summary}
         if args.shard_lerobot:
-            ep_dirs = [args.out / v.stem for v in mp4s if (args.out / v.stem).exists()]
+            ep_dirs = sorted(p.parent for p in args.out.glob("*/run_report.json"))
             if ep_dirs:
                 payload["sharding"] = pack_sharded_lerobot_v3(
                     ep_dirs,

@@ -10,6 +10,7 @@ from src.egoannotate.batch_orchestrator import (
     BatchStateLedger,
     DeadLetterQueue,
     MultiGPUBatchOrchestrator,
+    assign_unique_episode_ids,
     compute_video_manifest_id,
 )
 from src.egoannotate.lerobot_sharding import pack_sharded_lerobot_v3
@@ -65,17 +66,20 @@ class RayStreamingOrchestrator:
             ctx = ray.data.DataContext.get_current()
             ctx.execution_options.resource_limits.object_store_memory = 2 * 1024**3
 
+            sorted_vps = sorted(video_paths)
+            mids = {vp: compute_video_manifest_id(vp) for vp in sorted_vps}
+            ep_ids = assign_unique_episode_ids(sorted_vps, manifest_ids=mids)
             records = [
                 {
-                    "manifest_id": compute_video_manifest_id(vp),
-                    "episode_id": vp.stem,
+                    "manifest_id": mids[vp],
+                    "episode_id": ep_ids[vp],
                     "video_path": str(vp),
-                    "output_dir": str(self.out_root / vp.stem),
+                    "output_dir": str(self.out_root / ep_ids[vp]),
                     "profile": self.profile,
                     "ledger_path": str(self.ledger.db_path),
                     "dlq_path": str(self.dlq.dlq_path),
                 }
-                for vp in sorted(video_paths)
+                for vp in sorted_vps
             ]
             for r in records:
                 self.ledger.register_video(
@@ -138,7 +142,7 @@ class RayStreamingOrchestrator:
 
         shard_report: dict[str, Any] | None = None
         if shard_lerobot:
-            ep_dirs = [self.out_root / vp.stem for vp in video_paths if (self.out_root / vp.stem).exists()]
+            ep_dirs = sorted(p.parent for p in self.out_root.glob("*/run_report.json"))
             if ep_dirs:
                 shard_report = pack_sharded_lerobot_v3(
                     ep_dirs,

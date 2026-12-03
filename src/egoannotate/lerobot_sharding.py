@@ -63,6 +63,84 @@ def _concat_mp4_files(mp4_paths: list[Path], dst_mp4: Path, target_fps: float | 
             raise RuntimeError(f"ffmpeg shard CFR remux failed: {res.stderr.strip()}")
 
 
+
+class _StreamingArrayStats:
+    """Exact float64 Chan/Welford parallel accumulator for O(1) RAM global dataset stats."""
+
+    def __init__(self) -> None:
+        self.count: int = 0
+        self.vmin: np.ndarray | None = None
+        self.vmax: np.ndarray | None = None
+        self.mean: np.ndarray | None = None
+        self.m2: np.ndarray | None = None
+
+    def update(self, arr: np.ndarray) -> None:
+        if arr.size == 0:
+            return
+        f = np.asarray(arr, dtype=np.float64)
+        if f.ndim == 1:
+            f = f[:, None]
+        n_b = int(f.shape[0])
+        if n_b == 0:
+            return
+        b_min = np.min(f, axis=0)
+        b_max = np.max(f, axis=0)
+        b_mean = np.mean(f, axis=0)
+        b_m2 = np.sum((f - b_mean) ** 2, axis=0)
+        if self.count == 0 or self.mean is None or self.m2 is None or self.vmin is None or self.vmax is None:
+            self.count = n_b
+            self.vmin = b_min
+            self.vmax = b_max
+            self.mean = b_mean
+            self.m2 = b_m2
+            return
+        n_a = self.count
+        n_tot = n_a + n_b
+        delta = b_mean - self.mean
+        self.mean = self.mean + delta * (float(n_b) / float(n_tot))
+        self.m2 = self.m2 + b_m2 + (delta ** 2) * (float(n_a) * float(n_b) / float(n_tot))
+        self.vmin = np.minimum(self.vmin, b_min)
+        self.vmax = np.maximum(self.vmax, b_max)
+        self.count = n_tot
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.count == 0 or self.mean is None or self.m2 is None or self.vmin is None or self.vmax is None:
+            return {"min": [], "max": [], "mean": [], "std": [], "count": [0]}
+        std = np.sqrt(np.maximum(self.m2 / float(self.count), 0.0))
+        return {
+            "min": [round(float(v), 6) for v in self.vmin],
+            "max": [round(float(v), 6) for v in self.vmax],
+            "mean": [round(float(v), 6) for v in self.mean],
+            "std": [round(float(v), 6) for v in std],
+            "count": [int(self.count)],
+        }
+
+
+def _arrow_col_to_numpy(col: pa.ChunkedArray | pa.Array, dtype: Any) -> np.ndarray:
+    """Zero-copy Arrow->NumPy conversion for uniform list/scalar columns with safe fallback."""
+    arr_pa = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
+    n = len(arr_pa)
+    if n == 0:
+        return np.empty((0,), dtype=dtype)
+    if pa.types.is_list(arr_pa.type) or pa.types.is_large_list(arr_pa.type):
+        try:
+            offs = arr_pa.offsets.to_numpy(zero_copy_only=False)
+            if offs.size == n + 1 and int(offs[0]) == 0:
+                widths = np.diff(offs)
+                if widths.size > 0 and int(widths[0]) > 0 and bool(np.all(widths == widths[0])):
+                    vals = arr_pa.values.to_numpy(zero_copy_only=False)
+                    if int(offs[-1]) == len(vals):
+                        return np.asarray(vals.reshape(n, int(widths[0])), dtype=dtype)
+        except (ValueError, TypeError, pa.ArrowInvalid):
+            pass
+    elif not pa.types.is_nested(arr_pa.type):
+        try:
+            return np.asarray(arr_pa.to_numpy(zero_copy_only=False), dtype=dtype)
+        except (ValueError, TypeError, pa.ArrowInvalid):
+            pass
+    return np.asarray(arr_pa.to_pylist(), dtype=dtype)
+
+
 def pack_sharded_lerobot_v3(
     episode_dirs: list[Path],
     output_dir: Path,
@@ -71,6 +149,7 @@ def pack_sharded_lerobot_v3(
     min_quality_score: float = 0.0,
     run_validation_gate: bool = True,
     ledger_path: Path | None = None,
+    chunks_size: int = 1000,
 ) -> dict[str, Any]:
     """Atomically pack QA-verified episode runs into a multi-episode sharded LeRobot v3.0 dataset."""
     out_final = Path(output_dir)
@@ -98,13 +177,14 @@ def pack_sharded_lerobot_v3(
     base_info: dict[str, Any] | None = None
     dataset_fps: float = 30.0
 
-    stats_acc: dict[str, list[np.ndarray]] = {
-        "observation.state": [],
-        "action": [],
-        "action.canonical_delta": [],
-        "action.chunk_relative_se3": [],
-        "observation.tactile": [],
-        "observation.camera_pose_world": [],
+    chunks_size_eff = max(1, int(chunks_size))
+    stats_acc: dict[str, _StreamingArrayStats] = {
+        "observation.state": _StreamingArrayStats(),
+        "action": _StreamingArrayStats(),
+        "action.canonical_delta": _StreamingArrayStats(),
+        "action.chunk_relative_se3": _StreamingArrayStats(),
+        "observation.tactile": _StreamingArrayStats(),
+        "observation.camera_pose_world": _StreamingArrayStats(),
     }
     per_episode_stats: list[dict[str, Any]] = []
 
@@ -112,9 +192,14 @@ def pack_sharded_lerobot_v3(
         nonlocal shard_idx, shard_tables, shard_videos, shard_frames, shard_video_cursor_s, shard_video_spec
         if not shard_tables:
             return
+        c_idx, f_idx = divmod(shard_idx, chunks_size_eff)
+        s_data_dir = staging / "data" / f"chunk-{c_idx:03d}"
+        s_vid_dir = staging / "videos" / "observation.images.ego" / f"chunk-{c_idx:03d}"
+        s_data_dir.mkdir(parents=True, exist_ok=True)
+        s_vid_dir.mkdir(parents=True, exist_ok=True)
         combined = pa.concat_tables(shard_tables, promote_options="default")
-        pq.write_table(combined, data_dir / f"file-{shard_idx:03d}.parquet")
-        _concat_mp4_files(shard_videos, vid_dir / f"file-{shard_idx:03d}.mp4", target_fps=dataset_fps)
+        pq.write_table(combined, s_data_dir / f"file-{f_idx:03d}.parquet")
+        _concat_mp4_files(shard_videos, s_vid_dir / f"file-{f_idx:03d}.mp4", target_fps=dataset_fps)
         shard_idx += 1
         shard_tables = []
         shard_videos = []
@@ -220,7 +305,7 @@ def pack_sharded_lerobot_v3(
                 elif cname == "task_index":
                     new_cols[cname] = pa.array(remapped_tids, type=pa.int64())
                 elif cname == "subtask_index":
-                    orig_st = np.asarray(tbl[cname].to_pylist(), dtype=np.int64)
+                    orig_st = _arrow_col_to_numpy(tbl[cname], np.int64)
                     new_cols[cname] = pa.array(orig_st + subtask_offset, type=pa.int64())
                 elif cname == "timestamp":
                     new_cols[cname] = pa.array(
@@ -233,11 +318,11 @@ def pack_sharded_lerobot_v3(
             ep_stat_entry: dict[str, Any] = {"episode_index": ep_idx, "episode_id": rep["episode_id"]}
             for cname_s in tbl.column_names:
                 if cname_s.startswith("retargeted.") and cname_s not in stats_acc:
-                    stats_acc[cname_s] = []
-            for skey, acc_list in stats_acc.items():
+                    stats_acc[cname_s] = _StreamingArrayStats()
+            for skey, acc_obj in stats_acc.items():
                 if skey in tbl.column_names:
-                    arr = np.asarray(tbl[skey].to_pylist(), dtype=np.float32)
-                    acc_list.append(arr)
+                    arr = _arrow_col_to_numpy(tbl[skey], np.float32)
+                    acc_obj.update(arr)
                     ep_stat_entry[skey] = _array_stats(arr)
             per_episode_stats.append(ep_stat_entry)
 
@@ -247,18 +332,19 @@ def pack_sharded_lerobot_v3(
             if ep_goal not in global_tasks:
                 global_tasks[ep_goal] = len(global_tasks)
 
+            cur_chunk_idx, cur_file_idx = divmod(shard_idx, chunks_size_eff)
             episode_rows.append(
                 {
                     "episode_index": ep_idx,
                     "episode_id": str(rep["episode_id"]),
                     "tasks": [ep_goal],
                     "length": ep_len,
-                    "data/chunk_index": 0,
-                    "data/file_index": shard_idx,
+                    "data/chunk_index": cur_chunk_idx,
+                    "data/file_index": cur_file_idx,
                     "dataset_from_index": global_frame_cursor,
                     "dataset_to_index": global_frame_cursor + ep_len,
-                    "videos/observation.images.ego/chunk_index": 0,
-                    "videos/observation.images.ego/file_index": shard_idx,
+                    "videos/observation.images.ego/chunk_index": cur_chunk_idx,
+                    "videos/observation.images.ego/file_index": cur_file_idx,
                     "videos/observation.images.ego/from_timestamp": round(shard_video_cursor_s, 6),
                     "videos/observation.images.ego/to_timestamp": round(shard_video_cursor_s + dur_s, 6),
                     "robot_readiness_score": q_score,
@@ -371,6 +457,7 @@ def pack_sharded_lerobot_v3(
             {
                 "codebase_version": "v3.0",
                 "fps": dataset_fps,
+                "chunks_size": chunks_size_eff,
                 "total_episodes": len(episode_rows),
                 "total_frames": global_frame_cursor,
                 "total_tasks": len(tasks_sorted),
@@ -384,9 +471,9 @@ def pack_sharded_lerobot_v3(
         (meta_dir / "info.json").write_text(json.dumps(info_out, indent=2), encoding="utf-8")
 
         global_stats: dict[str, Any] = {}
-        for skey, parts in stats_acc.items():
-            if parts:
-                global_stats[skey] = _array_stats(np.concatenate(parts, axis=0))
+        for skey, acc_obj in stats_acc.items():
+            if acc_obj.count > 0:
+                global_stats[skey] = acc_obj.to_dict()
         (meta_dir / "stats.json").write_text(json.dumps(global_stats, indent=2), encoding="utf-8")
         (meta_dir / "episodes_stats.json").write_text(json.dumps(per_episode_stats, indent=2), encoding="utf-8")
 
