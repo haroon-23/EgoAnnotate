@@ -369,25 +369,6 @@ def export_lerobot_v3(
         meta_dir / "subtasks.parquet",
     )
 
-    ep_meta = {
-        "episode_index": 0,
-        "episode_id": ir.episode_id,
-        "tasks": [ir.language.task_goal],
-        "length": n,
-        "data/chunk_index": 0,
-        "data/file_index": 0,
-        "dataset_from_index": 0,
-        "dataset_to_index": n,
-        "videos/observation.images.ego/chunk_index": 0,
-        "videos/observation.images.ego/file_index": 0,
-        "videos/observation.images.ego/from_timestamp": 0.0,
-        "videos/observation.images.ego/to_timestamp": round(float(n) / max(float(ir.video.processing_fps), 1e-6), 6),
-        "robot_readiness_score": ir.quality.robot_readiness_score,
-        "quality_verdict": ir.quality.verdict,
-        "environment_tag": ir.language.environment_tag,
-        "domain_taxonomy": ir.language.domain_taxonomy,
-        "depth_provenance": ir.scale_provenance.depth_provenance,
-    }
     (meta_dir / "episodes.jsonl").unlink(missing_ok=True)
     pq.write_table(
         pa.table(

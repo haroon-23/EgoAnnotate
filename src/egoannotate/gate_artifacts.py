@@ -1355,7 +1355,7 @@ def _render_distinct_deliverables(
                 ax, ay = qx + 150, qy + 290
                 ang = -math.pi * 0.5
                 seg_len = 52 if len(q_row) >= 7 else 68
-                for j_i, j_val in enumerate(q_row[:5]):
+                for _j_i, j_val in enumerate(q_row[:5]):
                     ang += float(j_val) * 0.38
                     nx = int(ax + seg_len * math.cos(ang))
                     ny = int(ay + seg_len * math.sin(ang))

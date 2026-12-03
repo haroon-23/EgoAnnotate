@@ -369,7 +369,7 @@ def _detect_face_boxes_split(
     else:
         im = bgr
         inv_s = 1.0
-    im_h, im_w = im.shape[:2]
+    _im_h, im_w = im.shape[:2]
 
     haar_futures: list[Any] = []
     if haar_frontals or haar_profile is not None:
@@ -1012,7 +1012,7 @@ def verify_and_heal_exported_video(
     heal_passes = 0
     audited_idxs = _audited_index_set(mp4_path, sample_count=sample_count, include_dual_stride=include_dual_stride)
     for _ in range(max(1, max_passes)):
-        hits, g10_sharp, g16_conf, g16_sus_frames, g16_n = _audit_video_privacy_hits(
+        hits, g10_sharp, g16_conf, g16_sus_frames, _g16_n = _audit_video_privacy_hits(
             mp4_path,
             sample_count=sample_count,
             include_dual_stride=include_dual_stride,
