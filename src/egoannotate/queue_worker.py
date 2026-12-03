@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+import subprocess
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -158,7 +159,7 @@ class JobQueueStore:
                 pipe.run_video(Path(job["video_path"]), Path(job["output_dir"]), episode_id=jid)
                 rep_p = str(Path(job["output_dir"]) / "run_report.json")
                 self.update_status(jid, "COMPLETED", report_path=rep_p, error=None)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.update_status(jid, "FAILED", error=str(exc))
             return self.get_job(jid) or job
 

@@ -9,6 +9,7 @@ import multiprocessing as mp
 import os
 import queue
 import sqlite3
+import subprocess
 import time
 import traceback
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ _RECOVERABLE_WORKER_ERRORS = (
     AttributeError,
     ImportError,
     EOFError,
+    subprocess.SubprocessError,
 )
 
 

@@ -9,6 +9,7 @@ from typing import Any
 from src.egoannotate.batch_orchestrator import (
     BatchStateLedger,
     DeadLetterQueue,
+    _RECOVERABLE_WORKER_ERRORS,
     MultiGPUBatchOrchestrator,
     assign_unique_episode_ids,
     compute_video_manifest_id,
@@ -118,7 +119,7 @@ class RayStreamingOrchestrator:
                                 verdict=str(rep["quality"]["verdict"]),
                             )
                             statuses.append("OK")
-                        except (RuntimeError, ValueError, OSError, KeyError) as exc:
+                        except _RECOVERABLE_WORKER_ERRORS as exc:
                             ledger.transition(mid, "FAILED_DLQ", error_message=str(exc))
                             dlq.record(mid, ep_id, Path(vp_s), str(exc), str(exc), batch_scale=1.0)
                             statuses.append("FAILED_DLQ")
