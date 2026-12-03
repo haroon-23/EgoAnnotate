@@ -13,6 +13,7 @@ from src.egoannotate.observability import (
 )
 from src.egoannotate.pipeline_v3 import EgoAnnotateV3Pipeline
 from src.egoannotate.policy_train_v3 import run_policy_training_smoke
+from src.egoannotate.replay_controller import replay_episode_zero_shot
 from src.egoannotate.schemas import EpisodeIR
 
 
@@ -24,6 +25,8 @@ def annotate_video(
     config_path: str | Path | None = None,
     external_tactile_path: str | Path | None = None,
     calibration_yaml: str | Path | None = None,
+    metric_depth_path: str | Path | None = None,
+    imu_path: str | Path | None = None,
     consent_manifest_path: str | Path | None = None,
     episode_id: str | None = None,
     generate_qa_artifacts: bool = True,
@@ -34,6 +37,10 @@ def annotate_video(
         overrides.setdefault("tactile", {})["external_tactile_path"] = str(external_tactile_path)
     if calibration_yaml is not None:
         overrides.setdefault("geometry", {})["calibration_yaml"] = str(calibration_yaml)
+    if metric_depth_path is not None:
+        overrides.setdefault("geometry", {})["metric_depth_path"] = str(metric_depth_path)
+    if imu_path is not None:
+        overrides.setdefault("geometry", {})["imu_path"] = str(imu_path)
     if consent_manifest_path is not None:
         overrides.setdefault("privacy", {})["consent_manifest_path"] = str(consent_manifest_path)
 
@@ -74,3 +81,21 @@ def export_qa_artifacts(run_dir: str | Path, *, render_overlay: bool = True, pri
 def verify_policy_training(lerobot_dir: str | Path, epochs: int = 6) -> dict[str, Any]:
     """Run CPU PyTorch policy-training smoke check over an exported LeRobot v3 directory."""
     return run_policy_training_smoke(Path(lerobot_dir), epochs=epochs)
+
+
+def validate_robot_replay(
+    run_dir: str | Path,
+    *,
+    embodiment: str = "franka_panda",
+    control_hz: float = 100.0,
+    live_object_xyz: tuple[float, float, float] | None = None,
+    allow_uncalibrated_sim: bool = False,
+) -> dict[str, Any]:
+    """Validate 240 Hz PyBullet physics & optional live object-pose zero-shot warp on an episode."""
+    return replay_episode_zero_shot(
+        Path(run_dir),
+        embodiment=embodiment,
+        control_hz=control_hz,
+        live_object_xyz=live_object_xyz,
+        allow_uncalibrated_sim=allow_uncalibrated_sim,
+    )

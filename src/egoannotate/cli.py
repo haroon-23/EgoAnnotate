@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-from src.egoannotate.api import annotate_video, export_qa_artifacts, verify_policy_training
+from src.egoannotate.api import annotate_video, export_qa_artifacts, validate_robot_replay, verify_policy_training
 from src.egoannotate.batch_orchestrator import MultiGPUBatchOrchestrator
 from src.egoannotate.lerobot_sharding import pack_sharded_lerobot_v3
 from src.egoannotate.observability import configure_json_logging
@@ -49,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--config", type=Path, default=None)
     p_run.add_argument("--tactile", type=Path, default=None, help="Optional hardware tactile CSV/HDF5 stream.")
     p_run.add_argument("--calibration", type=Path, default=None, help="Optional calibrated camera intrinsics YAML.")
+    p_run.add_argument("--metric-depth", type=Path, default=None, help="Optional aligned metric depth stack (.npy/.npz/.h5) or PNG dir.")
+    p_run.add_argument("--imu", type=Path, default=None, help="Optional synchronized hardware IMU CSV/JSONL stream.")
     p_run.add_argument("--consent-manifest", type=Path, default=None, help="DPDP/GDPR consent manifest JSON.")
     p_run.add_argument("--episode-id", default=None)
     p_run.add_argument("--no-qa", action="store_true")
@@ -114,6 +116,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("lerobot_dir", type=Path)
     p_train.add_argument("--epochs", type=int, default=6)
 
+    p_rep = sub.add_parser("replay", help="Run 240 Hz PyBullet physics safety check & optional live object-pose zero-shot warp.")
+    p_rep.add_argument("run_dir", type=Path)
+    p_rep.add_argument("--embodiment", default="franka_panda")
+    p_rep.add_argument("--hz", type=float, default=100.0)
+    p_rep.add_argument("--live-object-xyz", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
+    p_rep.add_argument("--allow-uncalibrated-sim", action="store_true")
+
     sub.add_parser("audit-licenses", help="Print JSON commercial license audit of all registered plugins.")
     return p
 
@@ -130,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             external_tactile_path=args.tactile,
             calibration_yaml=args.calibration,
+            metric_depth_path=args.metric_depth,
+            imu_path=args.imu,
             consent_manifest_path=args.consent_manifest,
             episode_id=args.episode_id,
             generate_qa_artifacts=not args.no_qa,
@@ -221,6 +232,18 @@ def main(argv: list[str] | None = None) -> int:
         res = verify_policy_training(args.lerobot_dir, epochs=args.epochs)
         print(json.dumps(res, indent=2))
         return 0
+
+    if args.command == "replay":
+        xyz = tuple(float(v) for v in args.live_object_xyz) if args.live_object_xyz else None
+        res = validate_robot_replay(
+            args.run_dir,
+            embodiment=args.embodiment,
+            control_hz=args.hz,
+            live_object_xyz=xyz,  # type: ignore[arg-type]
+            allow_uncalibrated_sim=args.allow_uncalibrated_sim,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res["approved_for_execution"] else 1
 
     if args.command == "audit-licenses":
         for mod_name in _PLUGIN_MODULES:

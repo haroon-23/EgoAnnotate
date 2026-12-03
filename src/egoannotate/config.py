@@ -96,6 +96,8 @@ class GeometryConfig(BaseModel):
     vo_resize_width: int = Field(default=640, ge=160, le=1920)
     depth_sample_stride: int = Field(default=5, ge=1, le=60)
     calibration_yaml: str | None = None
+    metric_depth_path: str | None = None
+    imu_path: str | None = None
 
 
 class BehaviorConfig(BaseModel):
@@ -171,6 +173,8 @@ class ExportConfig(BaseModel):
     render_qa_overlay: bool = True
     export_3d_viewer: bool = True
     generate_html_report: bool = True
+    export_robot_replay: bool = True
+    replay_control_hz: float = Field(default=100.0, ge=20.0, le=500.0)
 
 
 class PrivacyConfig(BaseModel):

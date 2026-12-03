@@ -59,6 +59,11 @@ from src.egoannotate.tactile import (
     ingest_external_tactile_stream,
     populate_rgb_tactile_proxies,
 )
+from src.egoannotate.metric_sensors import (
+    apply_hardware_imu_gravity_alignment,
+    fuse_metric_depth_stream,
+)
+from src.egoannotate.replay_controller import export_robot_controller_bundle
 from src.egoannotate.video_io import VideoStreamReader, compute_frame_image_quality
 
 
@@ -88,9 +93,11 @@ class EgoAnnotateV3Pipeline:
         import hashlib
 
         cal = str(self.cfg.geometry.calibration_yaml or "")
+        md = str(self.cfg.geometry.metric_depth_path or "")
+        imu_s = str(self.cfg.geometry.imu_path or "")
         raw = (
             f"{self.cfg.perception.hand_backend}|{self.cfg.geometry.vo_backend}|"
-            f"{self.cfg.geometry.assumed_palm_width_m:.4f}|{cal}"
+            f"{self.cfg.geometry.assumed_palm_width_m:.4f}|{cal}|{md}|{imu_s}"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
 
@@ -720,6 +727,19 @@ class EgoAnnotateV3Pipeline:
                 reader.intrinsics,
                 self.cfg.geometry.depth_backend,
             )
+            if self.cfg.geometry.metric_depth_path:
+                fuse_metric_depth_stream(
+                    frames,
+                    scale_prov,
+                    Path(self.cfg.geometry.metric_depth_path),
+                    has_calibrated_intrinsics=bool(self.cfg.geometry.calibration_yaml),
+                )
+            if self.cfg.geometry.imu_path:
+                apply_hardware_imu_gravity_alignment(
+                    frames,
+                    scale_prov,
+                    Path(self.cfg.geometry.imu_path),
+                )
             sparse_pts = vo.sparse_world_points[:500]
             if use_cache:
                 cp = self._stage1_cache_path(reader.sha256, target_fps_tag=fps_tag)
@@ -821,6 +841,8 @@ class EgoAnnotateV3Pipeline:
             else None
         )
         export_summary = export_all_formats(ir, retargeted, v_path, out_dir, self.cfg)
+        if self.cfg.export.export_robot_replay:
+            export_summary["robot_replay"] = export_robot_controller_bundle(ir, retargeted, out_dir, self.cfg)
         if prepared_gate is not None and "lerobot_v3" in export_summary:
             consent_p = (
                 Path(self.cfg.privacy.consent_manifest_path)
@@ -855,6 +877,13 @@ class EgoAnnotateV3Pipeline:
                 "subtasks_count": len(language.subtasks),
                 "segments_count": len(segments),
                 "discovered_objects": language.discovered_objects,
+            },
+            "robot_replay": {
+                "vla_training_ready": export_summary.get("robot_replay", {}).get("vla_training_ready", True),
+                "sim_replay_ready": export_summary.get("robot_replay", {}).get("sim_replay_ready", False),
+                "hardware_replay_ready": export_summary.get("robot_replay", {}).get("hardware_replay_ready", False),
+                "replay_blockers": export_summary.get("robot_replay", {}).get("replay_blockers", []),
+                "certificate_path": export_summary.get("robot_replay", {}).get("certificate_path"),
             },
             "quality": {
                 "robot_readiness_score": quality.robot_readiness_score,
