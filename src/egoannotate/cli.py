@@ -121,7 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--embodiment", default="franka_panda")
     p_rep.add_argument("--hz", type=float, default=100.0)
     p_rep.add_argument("--live-object-xyz", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
+    p_rep.add_argument("--live-object-rpy-deg", type=float, nargs=3, default=None, metavar=("R", "P", "Y"))
     p_rep.add_argument("--allow-uncalibrated-sim", action="store_true")
+    p_rep.add_argument("--export-npz", type=Path, default=None, help="Save approved 100 Hz float64 trajectory .npz.")
 
     sub.add_parser("audit-licenses", help="Print JSON commercial license audit of all registered plugins.")
     return p
@@ -235,12 +237,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "replay":
         xyz = tuple(float(v) for v in args.live_object_xyz) if args.live_object_xyz else None
+        rpy = tuple(float(v) for v in args.live_object_rpy_deg) if args.live_object_rpy_deg else None
         res = validate_robot_replay(
             args.run_dir,
             embodiment=args.embodiment,
             control_hz=args.hz,
             live_object_xyz=xyz,  # type: ignore[arg-type]
+            live_object_rpy_deg=rpy,  # type: ignore[arg-type]
             allow_uncalibrated_sim=args.allow_uncalibrated_sim,
+            export_npz=args.export_npz,
         )
         print(json.dumps(res, indent=2))
         return 0 if res["approved_for_execution"] else 1

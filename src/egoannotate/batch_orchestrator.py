@@ -329,6 +329,7 @@ def _gpu_worker_loop(
         torch.backends.cuda.matmul.allow_tf32 = True
 
     from src.egoannotate.config import load_config
+    from src.egoannotate.metric_sensors import discover_video_sensor_sidecars
     from src.egoannotate.pipeline_v3 import EgoAnnotateV3Pipeline
 
     ledger = BatchStateLedger(Path(ledger_path))
@@ -339,6 +340,10 @@ def _gpu_worker_loop(
         overrides = {"runtime": {"device": "cpu"}}
     cfg = load_config(profile=profile, overrides=overrides)
     pipe = EgoAnnotateV3Pipeline(cfg=cfg)
+    base_calib = cfg.geometry.calibration_yaml
+    base_depth = cfg.geometry.metric_depth_path
+    base_imu = cfg.geometry.imu_path
+    base_tactile = cfg.tactile.external_tactile_path
     reported_ids: set[str] = set()
 
     print(f"[{device_str}] Worker online with {len(items)} video(s)", flush=True)
@@ -383,7 +388,18 @@ def _gpu_worker_loop(
                 )
                 t0 = time.time()
                 try:
-                    pipe.run_video(vp, ep_out, episode_id=item.episode_id, use_cache=True)
+                    sidecars = discover_video_sensor_sidecars(vp)
+                    pipe.cfg.geometry.calibration_yaml = sidecars["calibration_yaml"] or base_calib
+                    pipe.cfg.geometry.metric_depth_path = sidecars["metric_depth_path"] or base_depth
+                    pipe.cfg.geometry.imu_path = sidecars["imu_path"] or base_imu
+                    pipe.cfg.tactile.external_tactile_path = sidecars["external_tactile_path"] or base_tactile
+                    try:
+                        pipe.run_video(vp, ep_out, episode_id=item.episode_id, use_cache=True)
+                    finally:
+                        pipe.cfg.geometry.calibration_yaml = base_calib
+                        pipe.cfg.geometry.metric_depth_path = base_depth
+                        pipe.cfg.geometry.imu_path = base_imu
+                        pipe.cfg.tactile.external_tactile_path = base_tactile
                     wall_s = time.time() - t0
                     rep = json.loads(rep_file.read_text(encoding="utf-8"))
                     q_score = float(rep["quality"]["robot_readiness_score"])

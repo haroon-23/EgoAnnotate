@@ -279,3 +279,59 @@ def apply_hardware_imu_gravity_alignment(
         "gravity_aligned": True,
         "tilt_corrected_deg": round(tilt_deg, 3),
     }
+
+
+def discover_video_sensor_sidecars(video_path: Path) -> dict[str, str | None]:
+    """Auto-discover optional sibling calibration, metric depth, IMU & tactile sidecars for a video."""
+    vp = Path(video_path)
+    parent = vp.parent
+    stem = vp.stem
+
+    def _first_existing(candidates: list[Path], *, allow_dir: bool = False) -> str | None:
+        for cand in candidates:
+            if cand.is_file() or (allow_dir and cand.is_dir()):
+                return str(cand)
+        return None
+
+    calib = _first_existing(
+        [
+            parent / f"{stem}.calib.yaml",
+            parent / f"{stem}_calib.yaml",
+            parent / f"{stem}.calibration.yaml",
+            parent / "calibration.yaml",
+        ]
+    )
+    depth = _first_existing(
+        [
+            parent / f"{stem}.depth.npz",
+            parent / f"{stem}_depth.npz",
+            parent / f"{stem}.depth.npy",
+            parent / f"{stem}_depth.npy",
+            parent / f"{stem}.depth.h5",
+            parent / f"{stem}_depth.h5",
+            parent / f"{stem}_depth",
+        ],
+        allow_dir=True,
+    )
+    imu = _first_existing(
+        [
+            parent / f"{stem}.imu.csv",
+            parent / f"{stem}_imu.csv",
+            parent / f"{stem}.imu.jsonl",
+            parent / f"{stem}_imu.jsonl",
+        ]
+    )
+    tactile = _first_existing(
+        [
+            parent / f"{stem}.tactile.csv",
+            parent / f"{stem}_tactile.csv",
+            parent / f"{stem}.tactile.h5",
+            parent / f"{stem}_tactile.h5",
+        ]
+    )
+    return {
+        "calibration_yaml": calib,
+        "metric_depth_path": depth,
+        "imu_path": imu,
+        "external_tactile_path": tactile,
+    }

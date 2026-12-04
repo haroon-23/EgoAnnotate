@@ -1,4 +1,4 @@
-"""240 Hz PyBullet closed-loop physics replay validator, C2 100 Hz controller exporter & object-centric SE(3) warping."""
+"""Exact-clock PyBullet closed-loop physics replay validator, C2 100 Hz binary controller export & 6-DoF SE(3) warp."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import pybullet as pb
 from scipy.interpolate import CubicSpline
+from scipy.signal import butter, savgol_filter, sosfiltfilt
+from scipy.spatial.transform import Rotation
 
 from src.egoannotate.config import PipelineConfig
 from src.egoannotate.ik_batched import clamp_targets_to_workspace
@@ -24,18 +26,55 @@ from src.egoannotate.retargeting_v3 import (
 from src.egoannotate.schemas import EpisodeIR
 
 
+def condition_joint_trajectory(
+    qpos: np.ndarray,
+    timestamps_s: np.ndarray | None = None,
+    *,
+    cutoff_hz: float = 4.5,
+    window_length: int = 7,
+    polyorder: int = 3,
+) -> np.ndarray:
+    """Apply zero-phase 4th-order Butterworth low-pass conditioning to damp perception jitter without masking teleports."""
+    q_in = np.asarray(qpos, dtype=np.float64)
+    if q_in.ndim == 1:
+        q_in = q_in[:, None]
+    n_in = q_in.shape[0]
+    if n_in < 5:
+        return q_in.copy()
+
+    sample_hz = 30.0
+    if timestamps_s is not None and len(timestamps_s) >= 2:
+        diffs = np.diff(np.asarray(timestamps_s, dtype=np.float64).reshape(-1))
+        pos_diffs = diffs[diffs > 1e-6]
+        if pos_diffs.size > 0:
+            sample_hz = float(1.0 / np.median(pos_diffs))
+
+    if n_in >= 12 and sample_hz > (2.2 * cutoff_hz):
+        sos = butter(4, cutoff_hz / (0.5 * sample_hz), btype="low", output="sos")
+        padlen = min(15, n_in - 1)
+        return np.asarray(sosfiltfilt(sos, q_in, axis=0, padlen=padlen), dtype=np.float64)
+
+    w = min(int(window_length), n_in if n_in % 2 == 1 else n_in - 1)
+    if w < 5 or w <= polyorder:
+        return q_in.copy()
+    return np.asarray(savgol_filter(q_in, window_length=w, polyorder=polyorder, axis=0), dtype=np.float64)
+
+
 def resample_c2_controller_trajectory(
     timestamps_s: np.ndarray,
     qpos: np.ndarray,
     control_hz: float = 100.0,
     *,
     clamp_endpoints: bool = False,
+    condition_jitter: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Resample discrete joint waypoints into a C2-smooth cubic spline (optionally clamped to zero endpoint vel)."""
+    """Resample discrete joint waypoints into a C2-smooth cubic spline."""
     t_in = np.asarray(timestamps_s, dtype=np.float64).reshape(-1)
     q_in = np.asarray(qpos, dtype=np.float64)
     if q_in.ndim == 1:
         q_in = q_in[:, None]
+    if condition_jitter:
+        q_in = condition_joint_trajectory(q_in, timestamps_s=t_in)
     n_in, dof = q_in.shape
     hz = max(10.0, float(control_hz))
     dt = 1.0 / hz
@@ -50,7 +89,6 @@ def resample_c2_controller_trajectory(
         z = np.zeros((1, dof), dtype=np.float64)
         return t_out, q_in.copy(), z, z, z
 
-    # Ensure strictly increasing timestamps
     t_rel = t_in - t_in[0]
     for i in range(1, len(t_rel)):
         if t_rel[i] <= t_rel[i - 1]:
@@ -73,7 +111,14 @@ def _match_urdf_joint_to_column(
     urdf_joint_name: str,
     traj_joint_names: list[str],
     used_cols: set[int],
+    *,
+    preferred_prefix: str | None = None,
 ) -> int | None:
+    if preferred_prefix:
+        pref_name = f"{preferred_prefix}_{urdf_joint_name}"
+        for idx, jn in enumerate(traj_joint_names):
+            if idx not in used_cols and jn == pref_name:
+                return idx
     for idx, jn in enumerate(traj_joint_names):
         if idx not in used_cols and jn == urdf_joint_name:
             return idx
@@ -108,6 +153,37 @@ def _resolve_urdf_for_embodiment(emb_name: str, cfg: PipelineConfig) -> tuple[Pa
     return up.resolve(), spec
 
 
+def _needs_split_arm_validation(
+    spec: dict[str, Any],
+    urdf_path: Path,
+    joint_names: list[str],
+) -> list[str]:
+    """Return arm side prefixes when a bimanual YAML shares a single-arm URDF (e.g., dual_arm_franka)."""
+    arms = spec.get("arms") or []
+    sides = [str(a["side"]) for a in arms if a.get("side")]
+    if len(sides) < 2:
+        return []
+    cid = pb.connect(pb.DIRECT)
+    try:
+        body = pb.loadURDF(str(urdf_path), useFixedBase=True, physicsClientId=cid)
+        urdf_mov = [
+            (pb.getJointInfo(body, j, physicsClientId=cid)[1].decode("utf-8"))
+            for j in range(pb.getNumJoints(body, physicsClientId=cid))
+            if pb.getJointInfo(body, j, physicsClientId=cid)[2] in (pb.JOINT_REVOLUTE, pb.JOINT_PRISMATIC)
+        ]
+    finally:
+        pb.disconnect(cid)
+    if not urdf_mov:
+        return []
+    # If URDF already encodes both sides (e.g., left_shoulder_pitch + right_shoulder_pitch), run once as native bimanual.
+    has_side_in_urdf = all(any(un.startswith(f"{s}_") for un in urdf_mov) for s in sides)
+    if has_side_in_urdf:
+        return []
+    # Check if trajectory exposes prefixed columns for each arm side matching the shared single-arm URDF.
+    matched_sides = [s for s in sides if any(f"{s}_{urdf_mov[0]}" == jn for jn in joint_names)]
+    return matched_sides if len(matched_sides) >= 2 else []
+
+
 def validate_trajectory_physics_replay(
     *,
     emb_name: str,
@@ -122,10 +198,22 @@ def validate_trajectory_physics_replay(
     max_accel_radps2: float = 18.0,
     max_jerk_radps3: float = 250.0,
     table_z_m: float = -0.10,
+    condition_jitter: bool = True,
+    arm_prefix: str | None = None,
 ) -> dict[str, Any]:
-    """Run headless 240 Hz PyBullet closed-loop PD physics replay, collision check & inverse-dynamics torque audit."""
+    """Run exact-clock headless PyBullet closed-loop PD physics replay, multi-TCP clearance & torque audit."""
+    _, raw_q_ctrl, _, _, raw_qddd = resample_c2_controller_trajectory(
+        timestamps_s, qpos, control_hz=control_hz, condition_jitter=False
+    )
+    raw_peak_jerk = float(np.max(np.abs(raw_qddd))) if raw_qddd.size else 0.0
+
     t_ctrl, q_ctrl, qd_ctrl, qdd_ctrl, qddd_ctrl = resample_c2_controller_trajectory(
-        timestamps_s, qpos, control_hz=control_hz
+        timestamps_s, qpos, control_hz=control_hz, condition_jitter=condition_jitter
+    )
+    max_cond_dev_deg = (
+        float(np.max(np.degrees(np.abs(q_ctrl - raw_q_ctrl))))
+        if (q_ctrl.size and raw_q_ctrl.shape == q_ctrl.shape)
+        else 0.0
     )
     finite_ok = bool(
         np.all(np.isfinite(q_ctrl))
@@ -133,13 +221,19 @@ def validate_trajectory_physics_replay(
         and np.all(np.isfinite(qdd_ctrl))
     )
 
+    # Area #2: exact integer substep ratio so substeps * sim_dt == 1.0 / control_hz (zero time dilation)
+    ctrl_hz_eff = max(10.0, float(control_hz))
+    substeps = max(1, math.ceil(float(sim_hz) / ctrl_hz_eff))
+    effective_sim_hz = ctrl_hz_eff * float(substeps)
+    sim_dt = 1.0 / effective_sim_hz
+
     cid = pb.connect(pb.DIRECT)
     try:
         pb.resetSimulation(physicsClientId=cid)
         pb.setGravity(0.0, 0.0, -9.81, physicsClientId=cid)
-        sim_dt = 1.0 / max(float(sim_hz), float(control_hz))
         pb.setTimeStep(sim_dt, physicsClientId=cid)
         pb.setPhysicsEngineParameter(numSolverIterations=100, physicsClientId=cid)
+
         links_with_inertial: set[str] = set()
         try:
             u_root = ET.parse(urdf_path).getroot()
@@ -158,9 +252,22 @@ def validate_trajectory_physics_replay(
 
         num_j = pb.getNumJoints(body, physicsClientId=cid)
         synthesized_inertia = False
+        movable_jids: list[int] = []
+        movable_names: list[str] = []
+        j_lower: list[float] = []
+        j_upper: list[float] = []
+        j_max_force: list[float] = []
+        j_max_vel: list[float] = []
+        parent_map: dict[int, int] = {}
+        link_names: dict[int, str] = {}
+        used_urdf_limits = False
+
         for jid in range(num_j):
-            jinfo = pb.getJointInfo(body, jid, physicsClientId=cid)
-            child_link = jinfo[12].decode("utf-8") if isinstance(jinfo[12], bytes) else str(jinfo[12])
+            info = pb.getJointInfo(body, jid, physicsClientId=cid)
+            jtype = int(info[2])
+            parent_map[jid] = int(info[16])
+            child_link = info[12].decode("utf-8") if isinstance(info[12], bytes) else str(info[12])
+            link_names[jid] = child_link
             if child_link not in links_with_inertial:
                 pb.changeDynamics(
                     body,
@@ -171,19 +278,6 @@ def validate_trajectory_physics_replay(
                     physicsClientId=cid,
                 )
                 synthesized_inertia = True
-        movable_jids: list[int] = []
-        movable_names: list[str] = []
-        j_lower: list[float] = []
-        j_upper: list[float] = []
-        j_max_force: list[float] = []
-        j_max_vel: list[float] = []
-        parent_map: dict[int, int] = {}
-        used_urdf_limits = False
-
-        for jid in range(num_j):
-            info = pb.getJointInfo(body, jid, physicsClientId=cid)
-            jtype = int(info[2])
-            parent_map[jid] = int(info[16])
             if jtype in (pb.JOINT_REVOLUTE, pb.JOINT_PRISMATIC):
                 jname = info[1].decode("utf-8") if isinstance(info[1], bytes) else str(info[1])
                 lo, hi = float(info[8]), float(info[9])
@@ -204,11 +298,26 @@ def validate_trajectory_physics_replay(
                 j_max_force.append(mf)
                 j_max_vel.append(mv)
 
-        # Map URDF movable joints to trajectory columns
+        # Area #3a: collect ALL leaf / TCP end-effector links (catches both left_hand_tcp and right_hand_tcp)
+        parent_ids = set(parent_map.values())
+        tcp_link_ids: list[int] = sorted(
+            {
+                jid
+                for jid in range(num_j)
+                if (jid not in parent_ids)
+                or any(tok in link_names[jid].lower() for tok in ("tcp", "hand", "_ee", "tip"))
+            }
+        )
+        if not tcp_link_ids and num_j > 0:
+            tcp_link_ids = [num_j - 1]
+        checked_tcp_names = [link_names[lid] for lid in tcp_link_ids]
+
         used_cols: set[int] = set()
         col_map: list[int | None] = []
         for un in movable_names:
-            cidx = _match_urdf_joint_to_column(un, joint_names, used_cols)
+            cidx = _match_urdf_joint_to_column(
+                un, joint_names, used_cols, preferred_prefix=arm_prefix
+            )
             if cidx is not None:
                 used_cols.add(cidx)
             col_map.append(cidx)
@@ -231,23 +340,19 @@ def validate_trajectory_physics_replay(
                 q_mid = 0.5 * (j_lower[m_i] + j_upper[m_i])
                 q_urdf_cmd[:, m_i] = float(np.clip(q_mid, j_lower[m_i], j_upper[m_i]))
 
-        # Initialize robot cleanly at t=0 (matching initial trajectory velocity)
         for m_i, jid in enumerate(movable_jids):
             q0 = float(q_urdf_cmd[0, m_i]) if n_steps > 0 else 0.0
             qd0 = float(qd_urdf_cmd[0, m_i]) if n_steps > 0 else 0.0
             pb.resetJointState(body, jid, targetValue=q0, targetVelocity=qd0, physicsClientId=cid)
             pb.changeDynamics(body, jid, jointDamping=0.05, physicsClientId=cid)
 
-        # Build non-adjacent link-pair filter for self-collision checks
         adjacent_pairs: set[tuple[int, int]] = set()
         for jid, pid in parent_map.items():
             adjacent_pairs.add((min(jid, pid), max(jid, pid)))
-            # Grandparent links frequently touch across compact shoulder/wrist joints in simplified URDFs
             gp = parent_map.get(pid, -2)
             if gp >= -1:
                 adjacent_pairs.add((min(jid, gp), max(jid, gp)))
 
-        substeps = max(1, int(round(sim_hz / max(control_hz, 1.0))))
         track_errs_deg: list[float] = []
         self_collision_steps = 0
         table_violation_steps = 0
@@ -256,6 +361,7 @@ def validate_trajectory_physics_replay(
 
         kp_vec = [0.35] * n_mov
         kd_vec = [0.9] * n_mov
+        max_force_arr = np.maximum(np.asarray(j_max_force, dtype=np.float64), 1e-3)
 
         for s_i in range(n_steps):
             q_tgt = q_urdf_cmd[s_i].tolist()
@@ -289,10 +395,9 @@ def validate_trajectory_physics_replay(
                 )
                 tau_arr = np.asarray(id_tau, dtype=np.float64)
                 efforts_out[s_i] = tau_arr
-                ratios = np.abs(tau_arr) / np.maximum(np.asarray(j_max_force, dtype=np.float64), 1e-3)
+                ratios = np.abs(tau_arr) / max_force_arr
                 peak_torque_ratio = max(peak_torque_ratio, float(np.max(ratios)))
 
-            # Check non-adjacent self collisions
             contacts = pb.getContactPoints(bodyA=body, bodyB=body, physicsClientId=cid)
             has_self_col = False
             for cp in contacts:
@@ -304,10 +409,10 @@ def validate_trajectory_physics_replay(
             if has_self_col:
                 self_collision_steps += 1
 
-            # Check end-effector / link table-plane clearance
-            if num_j > 0:
-                ee_z = float(pb.getLinkState(body, num_j - 1, physicsClientId=cid)[0][2])
-                if ee_z < table_z_m:
+            # Check ALL leaf / TCP links against table_z_m
+            if tcp_link_ids:
+                link_states = pb.getLinkStates(body, tcp_link_ids, physicsClientId=cid)
+                if any(float(ls[0][2]) < table_z_m for ls in link_states):
                     table_violation_steps += 1
 
         max_vel_ratio = (
@@ -353,17 +458,23 @@ def validate_trajectory_physics_replay(
             hw_blockers.append(f"scale_uncertainty_too_high:{scale_uncertainty_pct:.2f}pct")
         hardware_ready = len(hw_blockers) == 0
 
-        # Recommended real-world impedance controller gains (Nm/rad, Nm*s/rad)
         rec_kp = [round(min(220.0, max(40.0, 2.0 * mf)), 1) for mf in j_max_force]
         rec_kd = [round(2.0 * math.sqrt(k) * 0.7, 2) for k in rec_kp]
+        out_joint_names = (
+            [f"{arm_prefix}_{un}" for un in movable_names] if arm_prefix else movable_names
+        )
 
         return {
             "embodiment": emb_name,
             "urdf_path": str(urdf_path),
-            "urdf_joint_names": movable_names,
+            "urdf_joint_names": out_joint_names,
             "matched_joints": int(sum(1 for c in col_map if c is not None)),
-            "control_hz": round(float(control_hz), 2),
-            "sim_hz": round(float(sim_hz), 2),
+            "matched_source_cols": sorted(int(c) for c in col_map if c is not None),
+            "validated_arms": [arm_prefix] if arm_prefix else ["all"],
+            "checked_tcp_links": checked_tcp_names,
+            "control_hz": round(ctrl_hz_eff, 2),
+            "sim_hz": round(effective_sim_hz, 2),
+            "substeps_per_control_tick": substeps,
             "steps": n_steps,
             "effort_limit_source": "urdf" if used_urdf_limits else "default_actuator_envelope",
             "inertial_source": "synthesized_kinematic_defaults" if synthesized_inertia else "urdf",
@@ -377,6 +488,8 @@ def validate_trajectory_physics_replay(
                 "peak_velocity_ratio": round(max_vel_ratio, 4),
                 "peak_accel_radps2": round(peak_accel, 4),
                 "peak_jerk_radps3": round(peak_jerk, 4),
+                "raw_peak_jerk_radps3": round(raw_peak_jerk, 4),
+                "max_conditioning_deviation_deg": round(max_cond_dev_deg, 4),
                 "self_collision_steps": self_collision_steps,
                 "table_violation_steps": table_violation_steps,
                 "is_calibrated_metric": bool(is_calibrated_metric),
@@ -395,9 +508,103 @@ def validate_trajectory_physics_replay(
         pb.disconnect(cid)
 
 
+def _validate_embodiment_with_dual_arm_support(
+    *,
+    emb_name: str,
+    spec: dict[str, Any],
+    urdf_path: Path,
+    timestamps_s: np.ndarray,
+    joint_names: list[str],
+    qpos: np.ndarray,
+    is_calibrated_metric: bool,
+    scale_uncertainty_pct: float,
+    control_hz: float,
+    table_z_m: float,
+) -> dict[str, Any]:
+    """Validate single-arm, native bimanual, OR shared-URDF dual-arm embodiments (Area #3b)."""
+    split_sides = _needs_split_arm_validation(spec, urdf_path, joint_names)
+    if not split_sides:
+        return validate_trajectory_physics_replay(
+            emb_name=emb_name,
+            urdf_path=urdf_path,
+            timestamps_s=timestamps_s,
+            joint_names=joint_names,
+            qpos=qpos,
+            is_calibrated_metric=is_calibrated_metric,
+            scale_uncertainty_pct=scale_uncertainty_pct,
+            control_hz=control_hz,
+            table_z_m=table_z_m,
+        )
+
+    per_side: list[dict[str, Any]] = []
+    for side in split_sides:
+        per_side.append(
+            validate_trajectory_physics_replay(
+                emb_name=emb_name,
+                urdf_path=urdf_path,
+                timestamps_s=timestamps_s,
+                joint_names=joint_names,
+                qpos=qpos,
+                is_calibrated_metric=is_calibrated_metric,
+                scale_uncertainty_pct=scale_uncertainty_pct,
+                control_hz=control_hz,
+                table_z_m=table_z_m,
+                arm_prefix=side,
+            )
+        )
+
+    base = dict(per_side[0])
+    all_jnames: list[str] = []
+    all_kp: list[float] = []
+    all_kd: list[float] = []
+    all_tcps: list[str] = []
+    all_blockers: set[str] = set()
+    for sr, side in zip(per_side, split_sides, strict=True):
+        all_jnames.extend(sr["urdf_joint_names"])
+        all_kp.extend(sr["impedance_gains"]["kp_nm_per_rad"])
+        all_kd.extend(sr["impedance_gains"]["kd_nms_per_rad"])
+        all_tcps.extend([f"{side}_{t}" for t in sr["checked_tcp_links"]])
+        all_blockers.update(sr["replay_blockers"])
+
+    base["urdf_joint_names"] = all_jnames
+    base["matched_joints"] = int(sum(int(sr["matched_joints"]) for sr in per_side))
+    base["matched_source_cols"] = sorted(
+        {int(c) for sr in per_side for c in sr.get("matched_source_cols", [])}
+    )
+    base["validated_arms"] = list(split_sides)
+    base["checked_tcp_links"] = all_tcps
+    base["sim_replay_ready"] = all(bool(sr["sim_replay_ready"]) for sr in per_side)
+    base["hardware_replay_ready"] = all(bool(sr["hardware_replay_ready"]) for sr in per_side)
+    base["replay_blockers"] = sorted(all_blockers)
+    base["impedance_gains"] = {"kp_nm_per_rad": all_kp, "kd_nms_per_rad": all_kd}
+    base["metrics"] = {
+        "mean_tracking_error_deg": round(max(float(sr["metrics"]["mean_tracking_error_deg"]) for sr in per_side), 4),
+        "max_tracking_error_deg": round(max(float(sr["metrics"]["max_tracking_error_deg"]) for sr in per_side), 4),
+        "peak_torque_ratio": round(max(float(sr["metrics"]["peak_torque_ratio"]) for sr in per_side), 4),
+        "peak_velocity_ratio": round(max(float(sr["metrics"]["peak_velocity_ratio"]) for sr in per_side), 4),
+        "peak_accel_radps2": round(max(float(sr["metrics"]["peak_accel_radps2"]) for sr in per_side), 4),
+        "peak_jerk_radps3": round(max(float(sr["metrics"]["peak_jerk_radps3"]) for sr in per_side), 4),
+        "raw_peak_jerk_radps3": round(max(float(sr["metrics"]["raw_peak_jerk_radps3"]) for sr in per_side), 4),
+        "max_conditioning_deviation_deg": round(
+            max(float(sr["metrics"]["max_conditioning_deviation_deg"]) for sr in per_side), 4
+        ),
+        "self_collision_steps": int(sum(int(sr["metrics"]["self_collision_steps"]) for sr in per_side)),
+        "table_violation_steps": int(sum(int(sr["metrics"]["table_violation_steps"]) for sr in per_side)),
+        "is_calibrated_metric": bool(is_calibrated_metric),
+        "scale_uncertainty_pct": round(float(scale_uncertainty_pct), 3),
+    }
+    base["_arrays"] = {
+        "timestamps_s": per_side[0]["_arrays"]["timestamps_s"],
+        "positions": np.concatenate([sr["_arrays"]["positions"] for sr in per_side], axis=1),
+        "velocities": np.concatenate([sr["_arrays"]["velocities"] for sr in per_side], axis=1),
+        "accelerations": np.concatenate([sr["_arrays"]["accelerations"] for sr in per_side], axis=1),
+        "effort_nm": np.concatenate([sr["_arrays"]["effort_nm"] for sr in per_side], axis=1),
+    }
+    return base
+
+
 def build_object_centric_se3_trajectory(ir: EpisodeIR) -> dict[str, Any]:
-    """Export object-relative SE(3) end-effector poses T_obj_to_ee(t) for live object-pose zero-shot warping."""
-    # Choose primary manipulated object anchor (most frequent detected track, else initial right/left wrist centroid)
+    """Export bimanual object-relative SE(3) end-effector poses T_obj_to_ee(t) for 6-DoF live warping."""
     track_positions: dict[int, list[np.ndarray]] = {}
     track_labels: dict[int, str] = {}
     for fr in ir.frames:
@@ -426,32 +633,44 @@ def build_object_centric_se3_trajectory(ir: EpisodeIR) -> dict[str, Any]:
         obj_label = "workspace_centroid"
         anchor_source = "hand_workspace_centroid"
 
+    def _norm_quat(raw_q: list[float]) -> list[float]:
+        q = np.asarray(raw_q, dtype=np.float64)
+        qn = float(np.linalg.norm(q))
+        q = (q / qn) if qn > 1e-6 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        return [round(float(v), 6) for v in q]
+
     steps: list[dict[str, Any]] = []
     for fr in ir.frames:
-        # Use right hand as primary manipulation EE when detected, else left hand
         hand = fr.right_hand if fr.right_hand.detected else fr.left_hand
         side = "right" if fr.right_hand.detected else ("left" if fr.left_hand.detected else "none")
-        rel_pos = np.asarray(hand.wrist_pos_world_m, dtype=np.float64) - obj_anchor_pos
-        quat = np.asarray(hand.wrist_quat_xyzw_world, dtype=np.float64)
-        qn = float(np.linalg.norm(quat))
-        quat = (quat / qn) if qn > 1e-6 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        rel_primary = np.asarray(hand.wrist_pos_world_m, dtype=np.float64) - obj_anchor_pos
+        rel_left = np.asarray(fr.left_hand.wrist_pos_world_m, dtype=np.float64) - obj_anchor_pos
+        rel_right = np.asarray(fr.right_hand.wrist_pos_world_m, dtype=np.float64) - obj_anchor_pos
         steps.append(
             {
                 "frame_idx": fr.frame_idx,
                 "timestamp_s": round(float(fr.timestamp_s), 6),
                 "active_side": side,
                 "valid": bool(hand.detected),
-                "rel_pos_obj_to_ee_m": [round(float(v), 5) for v in rel_pos],
-                "quat_xyzw_obj_to_ee": [round(float(q), 6) for q in quat],
+                "rel_pos_obj_to_ee_m": [round(float(v), 5) for v in rel_primary],
+                "quat_xyzw_obj_to_ee": _norm_quat(hand.wrist_quat_xyzw_world),
                 "gripper_aperture_m": round(float(hand.gripper_aperture_m), 5),
                 "contact_prob": round(
                     float(fr.tactile_right.contact_prob if side != "left" else fr.tactile_left.contact_prob), 4
                 ),
+                "left_valid": bool(fr.left_hand.detected),
+                "left_rel_pos_obj_to_ee_m": [round(float(v), 5) for v in rel_left],
+                "left_quat_xyzw_obj_to_ee": _norm_quat(fr.left_hand.wrist_quat_xyzw_world),
+                "left_gripper_aperture_m": round(float(fr.left_hand.gripper_aperture_m), 5),
+                "right_valid": bool(fr.right_hand.detected),
+                "right_rel_pos_obj_to_ee_m": [round(float(v), 5) for v in rel_right],
+                "right_quat_xyzw_obj_to_ee": _norm_quat(fr.right_hand.wrist_quat_xyzw_world),
+                "right_gripper_aperture_m": round(float(fr.right_hand.gripper_aperture_m), 5),
             }
         )
 
     return {
-        "schema": "egoannotate_object_centric_se3_v1",
+        "schema": "egoannotate_object_centric_se3_v2",
         "episode_id": ir.episode_id,
         "primary_object_label": obj_label,
         "anchor_source": anchor_source,
@@ -468,13 +687,13 @@ def export_robot_controller_bundle(
     out_dir: Path,
     cfg: PipelineConfig,
 ) -> dict[str, Any]:
-    """Run 240 Hz PyBullet physics validation & export 100 Hz ROS2-compatible controller bundles + object-centric SE(3)."""
+    """Run exact-clock PyBullet physics validation & export compact binary 100 Hz controller bundles + bimanual SE(3)."""
     replay_root = out_dir / "robot_replay"
     replay_root.mkdir(parents=True, exist_ok=True)
 
     obj_se3 = build_object_centric_se3_trajectory(ir)
     obj_se3_path = replay_root / "object_centric_se3.json"
-    obj_se3_path.write_text(json.dumps(obj_se3, indent=2), encoding="utf-8")
+    obj_se3_path.write_text(json.dumps(obj_se3, separators=(",", ":")), encoding="utf-8")
 
     timestamps = np.asarray([fr.timestamp_s for fr in ir.frames], dtype=np.float64)
     per_emb: dict[str, Any] = {}
@@ -488,8 +707,9 @@ def export_robot_controller_bundle(
             continue
         arms = spec.get("arms") or []
         min_table_z = min((float(a.get("table_z_m", -0.10)) for a in arms), default=-0.10) - 0.05
-        res = validate_trajectory_physics_replay(
+        res = _validate_embodiment_with_dual_arm_support(
             emb_name=emb_name,
+            spec=spec,
             urdf_path=urdf_p,
             timestamps_s=timestamps,
             joint_names=traj.joint_names,
@@ -500,44 +720,74 @@ def export_robot_controller_bundle(
             table_z_m=min_table_z,
         )
         arrays = res.pop("_arrays")
+        matched_cols = set(int(c) for c in res.pop("matched_source_cols", []))
+        aux_cols = [c for c in range(len(traj.joint_names)) if c not in matched_cols]
+        aux_joint_names = [traj.joint_names[c] for c in aux_cols]
+        n_ctrl_steps = int(len(arrays["timestamps_s"]))
+        if aux_cols and traj.qpos.shape[0] > 0:
+            q_aux_raw = np.asarray(traj.qpos[:, aux_cols], dtype=np.float64)
+            _, aux_pos, aux_vel, _, _ = resample_c2_controller_trajectory(
+                timestamps,
+                q_aux_raw,
+                control_hz=float(cfg.export.replay_control_hz),
+                condition_jitter=False,
+            )
+            aux_lo = np.min(q_aux_raw, axis=0)
+            aux_hi = np.max(q_aux_raw, axis=0)
+            aux_pos = np.clip(aux_pos, aux_lo[None, :], aux_hi[None, :])
+        else:
+            aux_pos = np.zeros((n_ctrl_steps, 0), dtype=np.float64)
+            aux_vel = np.zeros((n_ctrl_steps, 0), dtype=np.float64)
+
         emb_dir = replay_root / emb_name
         emb_dir.mkdir(parents=True, exist_ok=True)
 
-        # Write ROS2 trajectory_msgs/JointTrajectory-compatible 100 Hz JSON
-        t_arr = arrays["timestamps_s"]
-        pos_arr = arrays["positions"]
-        vel_arr = arrays["velocities"]
-        acc_arr = arrays["accelerations"]
-        eff_arr = arrays["effort_nm"]
-        points = [
-            {
-                "time_from_start_s": round(float(t_arr[i]), 5),
-                "positions": [round(float(v), 5) for v in pos_arr[i]],
-                "velocities": [round(float(v), 5) for v in vel_arr[i]],
-                "accelerations": [round(float(v), 5) for v in acc_arr[i]],
-                "effort_nm": [round(float(v), 4) for v in eff_arr[i]],
-            }
-            for i in range(len(t_arr))
-        ]
-        ctrl_payload = {
-            "schema": "ros2_joint_trajectory_v1",
+        # Area #1: lossless float64 compressed binary .npz (allow_pickle=False safe) + ROS2 metadata JSON
+        npz_path = emb_dir / "controller_trajectory_100hz.npz"
+        np.savez_compressed(
+            npz_path,
+            timestamps_s=np.asarray(arrays["timestamps_s"], dtype=np.float64),
+            positions=np.asarray(arrays["positions"], dtype=np.float64),
+            velocities=np.asarray(arrays["velocities"], dtype=np.float64),
+            accelerations=np.asarray(arrays["accelerations"], dtype=np.float64),
+            effort_nm=np.asarray(arrays["effort_nm"], dtype=np.float64),
+            joint_names=np.asarray(res["urdf_joint_names"], dtype=str),
+            aux_joint_names=np.asarray(aux_joint_names, dtype=str),
+            aux_positions=np.asarray(aux_pos, dtype=np.float64),
+            aux_velocities=np.asarray(aux_vel, dtype=np.float64),
+            kp_nm_per_rad=np.asarray(res["impedance_gains"]["kp_nm_per_rad"], dtype=np.float64),
+            kd_nms_per_rad=np.asarray(res["impedance_gains"]["kd_nms_per_rad"], dtype=np.float64),
+            control_hz=np.asarray([res["control_hz"]], dtype=np.float64),
+        )
+        res["aux_joint_names"] = aux_joint_names
+        meta_payload = {
+            "schema": "ros2_joint_trajectory_v2",
             "episode_id": ir.episode_id,
             "embodiment": emb_name,
             "control_hz": res["control_hz"],
+            "sim_hz": res["sim_hz"],
+            "substeps_per_control_tick": res["substeps_per_control_tick"],
+            "steps": res["steps"],
+            "dtype": "float64",
+            "pickle_free": True,
             "joint_names": res["urdf_joint_names"],
+            "aux_joint_names": aux_joint_names,
+            "validated_arms": res["validated_arms"],
+            "checked_tcp_links": res["checked_tcp_links"],
             "impedance_gains": res["impedance_gains"],
+            "trajectory_npz": npz_path.name,
             "safety_certificate": {
                 "sim_replay_ready": res["sim_replay_ready"],
                 "hardware_replay_ready": res["hardware_replay_ready"],
                 "replay_blockers": res["replay_blockers"],
                 "metrics": res["metrics"],
             },
-            "points": points,
         }
-        ctrl_path = emb_dir / "controller_trajectory_100hz.json"
-        ctrl_path.write_text(json.dumps(ctrl_payload), encoding="utf-8")
+        meta_path = emb_dir / "controller_metadata.json"
+        meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
 
-        res["controller_trajectory_json"] = str(ctrl_path)
+        res["controller_trajectory_npz"] = str(npz_path)
+        res["controller_metadata_json"] = str(meta_path)
         per_emb[emb_name] = res
         if res["sim_replay_ready"]:
             any_sim_ready = True
@@ -546,7 +796,7 @@ def export_robot_controller_bundle(
         all_blockers.update(res["replay_blockers"])
 
     certificate = {
-        "schema": "egoannotate_replay_certificate_v1",
+        "schema": "egoannotate_replay_certificate_v2",
         "episode_id": ir.episode_id,
         "vla_training_ready": True,
         "sim_replay_ready": any_sim_ready,
@@ -567,9 +817,11 @@ def replay_episode_zero_shot(
     embodiment: str = "franka_panda",
     control_hz: float = 100.0,
     live_object_xyz: tuple[float, float, float] | None = None,
+    live_object_rpy_deg: tuple[float, float, float] | None = None,
     allow_uncalibrated_sim: bool = False,
+    export_npz: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate (and optionally object-pose warp) an exported episode for direct robot replay."""
+    """Validate (and optionally 6-DoF bimanually object-pose warp) an exported episode for direct robot replay."""
     r_dir = Path(run_dir)
     cert_p = r_dir / "robot_replay" / "replay_certificate.json"
     obj_p = r_dir / "robot_replay" / "object_centric_se3.json"
@@ -579,7 +831,6 @@ def replay_episode_zero_shot(
         raise FileNotFoundError(f"Episode IR not found under run_dir: {ir_p}")
     ir = EpisodeIR.model_validate_json(ir_p.read_text(encoding="utf-8"))
 
-    # Resolve embodiment YAML + URDF
     yml_p = Path("configs/embodiments_v3") / f"{embodiment}.yaml"
     if not yml_p.exists():
         yml_p = Path("configs/embodiments") / f"{embodiment}.yaml"
@@ -599,50 +850,94 @@ def replay_episode_zero_shot(
         if len(timestamps) >= 2
         else (1.0 / 30.0)
     )
+    arms_spec = spec.get("arms") or [{}]
 
     warped_to_live_object = False
     if live_object_xyz is not None:
-        # Zero-shot object-centric warp: T_robot_to_ee(t) = live_obj_pos + rel_pos_obj_to_ee(t)
-        obj_se3 = json.loads(obj_p.read_text(encoding="utf-8")) if obj_p.exists() else build_object_centric_se3_trajectory(ir)
+        # Area #3c: 6-DoF rigid warp across ALL configured arms (single-arm or bimanual)
+        obj_se3 = (
+            json.loads(obj_p.read_text(encoding="utf-8"))
+            if obj_p.exists()
+            else build_object_centric_se3_trajectory(ir)
+        )
         live_anchor = np.asarray(live_object_xyz, dtype=np.float64)
+        rpy = live_object_rpy_deg if live_object_rpy_deg is not None else (0.0, 0.0, 0.0)
+        r_live = Rotation.from_euler("xyz", rpy, degrees=True).as_matrix()
         steps = obj_se3["steps"]
-        targets = np.asarray(
-            [live_anchor + np.asarray(s["rel_pos_obj_to_ee_m"], dtype=np.float64) for s in steps],
-            dtype=np.float64,
-        )
+
+        arm_targets: dict[str, np.ndarray] = {}
+        for arm_cfg in arms_spec:
+            side = str(arm_cfg.get("side", "right"))
+            side_key = f"{side}_rel_pos_obj_to_ee_m"
+            rel_arr = np.asarray(
+                [s.get(side_key, s["rel_pos_obj_to_ee_m"]) for s in steps],
+                dtype=np.float64,
+            )
+            arm_targets[side] = (rel_arr @ r_live.T) + live_anchor[None, :]
+
+        # Enforce bimanual minimum separation if both arms present
+        bimanual_min_sep = float(spec.get("bimanual_min_sep_m", 0.08))
+        if "left" in arm_targets and "right" in arm_targets:
+            lt, rt = arm_targets["left"], arm_targets["right"]
+            dist = np.linalg.norm(lt - rt, axis=1)
+            too_close = dist < bimanual_min_sep
+            if np.any(too_close):
+                push = 0.5 * (bimanual_min_sep - dist[too_close])
+                lt[too_close, 1] += push
+                rt[too_close, 1] -= push
+
         _, chains = load_kinematic_chains(urdf_p)
-        arm0 = (spec.get("arms") or [{}])[0]
-        chain = _select_arm_chain(chains, str(arm0.get("ee_link", "auto")))
-        targets = clamp_targets_to_workspace(targets, chain)
-        j_names, q_arm, _, _ = solve_arm_trajectory_ik(
-            chain=chain,
-            targets_base_m=targets,
-            dt_s=dt_s,
-            max_vel_radps=float(arm0.get("max_joint_vel_radps", 2.2)),
-            enforce_limits=True,
-            smooth_window=7,
-            clamp_reach=True,
-            ik_backend="auto",
-        )
-        joint_names = j_names
-        qpos = q_arm
+        joint_names_all: list[str] = []
+        q_blocks: list[np.ndarray] = []
+        multi_arm = len(arms_spec) >= 2
+        for arm_cfg in arms_spec:
+            side = str(arm_cfg.get("side", "right"))
+            chain = _select_arm_chain(chains, str(arm_cfg.get("ee_link", "auto")))
+            targets = clamp_targets_to_workspace(arm_targets[side], chain)
+            j_names, q_arm, _, _ = solve_arm_trajectory_ik(
+                chain=chain,
+                targets_base_m=targets,
+                dt_s=dt_s,
+                max_vel_radps=float(arm_cfg.get("max_joint_vel_radps", 2.2)),
+                enforce_limits=True,
+                smooth_window=7,
+                clamp_reach=True,
+                ik_backend="auto",
+            )
+            if multi_arm:
+                joint_names_all.extend(
+                    [jn if jn.startswith(f"{side}_") else f"{side}_{jn}" for jn in j_names]
+                )
+            else:
+                joint_names_all.extend(j_names)
+            q_blocks.append(q_arm)
+
+        joint_names = joint_names_all
+        qpos = np.concatenate(q_blocks, axis=1)
         warped_to_live_object = True
     else:
-        ctrl_p = r_dir / "robot_replay" / embodiment / "controller_trajectory_100hz.json"
-        if not ctrl_p.exists():
+        npz_p = r_dir / "robot_replay" / embodiment / "controller_trajectory_100hz.npz"
+        json_p = r_dir / "robot_replay" / embodiment / "controller_trajectory_100hz.json"
+        if npz_p.exists():
+            data = np.load(npz_p, allow_pickle=False)
+            timestamps = np.asarray(data["timestamps_s"], dtype=np.float64)
+            qpos = np.asarray(data["positions"], dtype=np.float64)
+            joint_names = [str(x) for x in data["joint_names"].tolist()]
+        elif json_p.exists():
+            ctrl = json.loads(json_p.read_text(encoding="utf-8"))
+            joint_names = list(ctrl["joint_names"])
+            pts = ctrl["points"]
+            timestamps = np.asarray([float(p["time_from_start_s"]) for p in pts], dtype=np.float64)
+            qpos = np.asarray([p["positions"] for p in pts], dtype=np.float64)
+        else:
             raise FileNotFoundError(
-                f"Controller trajectory not found at {ctrl_p}. Run pipeline with export_robot_replay=True first."
+                f"Controller trajectory not found at {npz_p}. Run pipeline with export_robot_replay=True first."
             )
-        ctrl = json.loads(ctrl_p.read_text(encoding="utf-8"))
-        joint_names = list(ctrl["joint_names"])
-        pts = ctrl["points"]
-        timestamps = np.asarray([float(p["time_from_start_s"]) for p in pts], dtype=np.float64)
-        qpos = np.asarray([p["positions"] for p in pts], dtype=np.float64)
 
-    arms_spec = spec.get("arms") or []
     min_table_z = min((float(a.get("table_z_m", -0.10)) for a in arms_spec), default=-0.10) - 0.05
-    res = validate_trajectory_physics_replay(
+    res = _validate_embodiment_with_dual_arm_support(
         emb_name=embodiment,
+        spec=spec,
         urdf_path=urdf_p.resolve(),
         timestamps_s=timestamps,
         joint_names=joint_names,
@@ -652,11 +947,31 @@ def replay_episode_zero_shot(
         control_hz=control_hz,
         table_z_m=min_table_z,
     )
-    res.pop("_arrays", None)
+    arrays = res.pop("_arrays", None)
+    res.pop("matched_source_cols", None)
     res["warped_to_live_object"] = warped_to_live_object
     res["live_object_xyz_m"] = list(live_object_xyz) if live_object_xyz is not None else None
+    res["live_object_rpy_deg"] = list(live_object_rpy_deg) if live_object_rpy_deg is not None else None
     res["approved_for_execution"] = bool(
         res["hardware_replay_ready"] or (allow_uncalibrated_sim and res["sim_replay_ready"])
     )
+    exported_path: str | None = None
+    if export_npz is not None and res["approved_for_execution"] and arrays is not None:
+        out_npz = Path(export_npz)
+        out_npz.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out_npz,
+            timestamps_s=np.asarray(arrays["timestamps_s"], dtype=np.float64),
+            positions=np.asarray(arrays["positions"], dtype=np.float64),
+            velocities=np.asarray(arrays["velocities"], dtype=np.float64),
+            accelerations=np.asarray(arrays["accelerations"], dtype=np.float64),
+            effort_nm=np.asarray(arrays["effort_nm"], dtype=np.float64),
+            joint_names=np.asarray(res["urdf_joint_names"], dtype=str),
+            kp_nm_per_rad=np.asarray(res["impedance_gains"]["kp_nm_per_rad"], dtype=np.float64),
+            kd_nms_per_rad=np.asarray(res["impedance_gains"]["kd_nms_per_rad"], dtype=np.float64),
+            control_hz=np.asarray([res["control_hz"]], dtype=np.float64),
+        )
+        exported_path = str(out_npz)
+    res["exported_npz"] = exported_path
     res["source_certificate"] = str(cert_p) if cert_p.exists() else None
     return res

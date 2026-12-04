@@ -89,7 +89,9 @@ def validate_robot_replay(
     embodiment: str = "franka_panda",
     control_hz: float = 100.0,
     live_object_xyz: tuple[float, float, float] | None = None,
+    live_object_rpy_deg: tuple[float, float, float] | None = None,
     allow_uncalibrated_sim: bool = False,
+    export_npz: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate 240 Hz PyBullet physics & optional live object-pose zero-shot warp on an episode."""
     return replay_episode_zero_shot(
@@ -97,5 +99,7 @@ def validate_robot_replay(
         embodiment=embodiment,
         control_hz=control_hz,
         live_object_xyz=live_object_xyz,
+        live_object_rpy_deg=live_object_rpy_deg,
         allow_uncalibrated_sim=allow_uncalibrated_sim,
+        export_npz=Path(export_npz) if export_npz is not None else None,
     )
