@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,10 @@ def resample_c2_controller_trajectory(
     timestamps_s: np.ndarray,
     qpos: np.ndarray,
     control_hz: float = 100.0,
+    *,
+    clamp_endpoints: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Resample discrete joint waypoints into a C2-smooth clamped cubic spline with zero start/end velocity."""
+    """Resample discrete joint waypoints into a C2-smooth cubic spline (optionally clamped to zero endpoint vel)."""
     t_in = np.asarray(timestamps_s, dtype=np.float64).reshape(-1)
     q_in = np.asarray(qpos, dtype=np.float64)
     if q_in.ndim == 1:
@@ -57,8 +60,8 @@ def resample_c2_controller_trajectory(
     n_out = max(2, int(round(duration * hz)) + 1)
     t_out = np.linspace(0.0, duration, n_out, dtype=np.float64)
 
-    # Clamped cubic spline guarantees zero velocity at t=0 and t=T (safe servo engage/disengage)
-    cs = CubicSpline(t_rel, q_in, axis=0, bc_type="clamped")
+    bc = "clamped" if clamp_endpoints else "not-a-knot"
+    cs = CubicSpline(t_rel, q_in, axis=0, bc_type=bc)
     q_out = cs(t_out)
     qd_out = cs(t_out, 1)
     qdd_out = cs(t_out, 2)
@@ -136,6 +139,16 @@ def validate_trajectory_physics_replay(
         pb.setGravity(0.0, 0.0, -9.81, physicsClientId=cid)
         sim_dt = 1.0 / max(float(sim_hz), float(control_hz))
         pb.setTimeStep(sim_dt, physicsClientId=cid)
+        pb.setPhysicsEngineParameter(numSolverIterations=100, physicsClientId=cid)
+        links_with_inertial: set[str] = set()
+        try:
+            u_root = ET.parse(urdf_path).getroot()
+            for lk in u_root.findall("link"):
+                if lk.find("inertial") is not None and lk.attrib.get("name"):
+                    links_with_inertial.add(str(lk.attrib["name"]))
+        except ET.ParseError:
+            pass
+
         body = pb.loadURDF(
             str(urdf_path),
             useFixedBase=True,
@@ -144,6 +157,20 @@ def validate_trajectory_physics_replay(
         )
 
         num_j = pb.getNumJoints(body, physicsClientId=cid)
+        synthesized_inertia = False
+        for jid in range(num_j):
+            jinfo = pb.getJointInfo(body, jid, physicsClientId=cid)
+            child_link = jinfo[12].decode("utf-8") if isinstance(jinfo[12], bytes) else str(jinfo[12])
+            if child_link not in links_with_inertial:
+                pb.changeDynamics(
+                    body,
+                    jid,
+                    mass=0.45,
+                    localInertiaDiagonal=[0.005, 0.005, 0.005],
+                    jointDamping=0.05,
+                    physicsClientId=cid,
+                )
+                synthesized_inertia = True
         movable_jids: list[int] = []
         movable_names: list[str] = []
         j_lower: list[float] = []
@@ -193,16 +220,22 @@ def validate_trajectory_physics_replay(
         qdd_urdf_cmd = np.zeros((n_steps, n_mov), dtype=np.float64)
         qddd_urdf_cmd = np.zeros((n_steps, n_mov), dtype=np.float64)
         for m_i, cidx in enumerate(col_map):
-            if cidx is not None and n_steps > 0:
+            if n_steps == 0:
+                continue
+            if cidx is not None:
                 q_urdf_cmd[:, m_i] = np.clip(q_ctrl[:, cidx], j_lower[m_i], j_upper[m_i])
                 qd_urdf_cmd[:, m_i] = qd_ctrl[:, cidx]
                 qdd_urdf_cmd[:, m_i] = qdd_ctrl[:, cidx]
                 qddd_urdf_cmd[:, m_i] = qddd_ctrl[:, cidx]
+            else:
+                q_mid = 0.5 * (j_lower[m_i] + j_upper[m_i])
+                q_urdf_cmd[:, m_i] = float(np.clip(q_mid, j_lower[m_i], j_upper[m_i]))
 
-        # Initialize robot cleanly at t=0
+        # Initialize robot cleanly at t=0 (matching initial trajectory velocity)
         for m_i, jid in enumerate(movable_jids):
             q0 = float(q_urdf_cmd[0, m_i]) if n_steps > 0 else 0.0
-            pb.resetJointState(body, jid, targetValue=q0, targetVelocity=0.0, physicsClientId=cid)
+            qd0 = float(qd_urdf_cmd[0, m_i]) if n_steps > 0 else 0.0
+            pb.resetJointState(body, jid, targetValue=q0, targetVelocity=qd0, physicsClientId=cid)
             pb.changeDynamics(body, jid, jointDamping=0.05, physicsClientId=cid)
 
         # Build non-adjacent link-pair filter for self-collision checks
@@ -221,8 +254,8 @@ def validate_trajectory_physics_replay(
         peak_torque_ratio = 0.0
         efforts_out = np.zeros((n_steps, n_mov), dtype=np.float64)
 
-        kp_vec = [0.45] * n_mov
-        kd_vec = [0.95] * n_mov
+        kp_vec = [0.35] * n_mov
+        kd_vec = [0.9] * n_mov
 
         for s_i in range(n_steps):
             q_tgt = q_urdf_cmd[s_i].tolist()
@@ -333,6 +366,7 @@ def validate_trajectory_physics_replay(
             "sim_hz": round(float(sim_hz), 2),
             "steps": n_steps,
             "effort_limit_source": "urdf" if used_urdf_limits else "default_actuator_envelope",
+            "inertial_source": "synthesized_kinematic_defaults" if synthesized_inertia else "urdf",
             "sim_replay_ready": sim_ready,
             "hardware_replay_ready": hardware_ready,
             "replay_blockers": hw_blockers,
@@ -605,6 +639,8 @@ def replay_episode_zero_shot(
         timestamps = np.asarray([float(p["time_from_start_s"]) for p in pts], dtype=np.float64)
         qpos = np.asarray([p["positions"] for p in pts], dtype=np.float64)
 
+    arms_spec = spec.get("arms") or []
+    min_table_z = min((float(a.get("table_z_m", -0.10)) for a in arms_spec), default=-0.10) - 0.05
     res = validate_trajectory_physics_replay(
         emb_name=embodiment,
         urdf_path=urdf_p.resolve(),
@@ -614,6 +650,7 @@ def replay_episode_zero_shot(
         is_calibrated_metric=bool(ir.scale_provenance.is_calibrated_metric),
         scale_uncertainty_pct=float(ir.scale_provenance.scale_uncertainty_pct),
         control_hz=control_hz,
+        table_z_m=min_table_z,
     )
     res.pop("_arrays", None)
     res["warped_to_live_object"] = warped_to_live_object

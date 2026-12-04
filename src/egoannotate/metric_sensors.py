@@ -78,11 +78,11 @@ def _load_metric_depth_frame(source: Path, frame_idx: int, cache: dict[str, Any]
             stack = np.load(source)
         elif suf == ".npz":
             data = np.load(source)
-            key = "depth" if "depth" in data else list(data.keys())[0]
+            key = "depth" if "depth" in data else next(iter(data.keys()))
             stack = data[key]
         elif suf in (".h5", ".hdf5"):
             with h5py.File(source, "r") as hf:
-                ds_key = "depth" if "depth" in hf else list(hf.keys())[0]
+                ds_key = "depth" if "depth" in hf else next(iter(hf.keys()))
                 stack = np.asarray(hf[ds_key])
         else:
             raise ValueError(f"Unsupported metric depth format: {source}")
