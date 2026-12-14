@@ -1,9 +1,14 @@
 <?xml version="1.0"?>
 <robot name="unitree_h1_dual_7dof">
-  <link name="torso_link"/>
-  <link name="left_s1"/><link name="left_s2"/><link name="left_s3"/>
-  <link name="left_elbow"/><link name="left_w1"/><link name="left_w2"/><link name="left_w3"/>
-  <link name="left_hand_tcp"/>
+  <link name="torso_link"><inertial><origin xyz="0 0 0.18" rpy="0 0 0"/><mass value="10.50"/><inertia ixx="0.14" ixy="0" ixz="0" iyy="0.10" iyz="0" izz="0.08"/></inertial><collision><origin xyz="0 0 0.18" rpy="0 0 0"/><geometry><box size="0.18 0.26 0.40"/></geometry></collision></link>
+  <link name="left_s1"><inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="1.05"/><inertia ixx="0.010" ixy="0" ixz="0" iyy="0.010" iyz="0" izz="0.008"/></inertial></link>
+  <link name="left_s2"><inertial><origin xyz="0 0 -0.10" rpy="0 0 0"/><mass value="0.95"/><inertia ixx="0.010" ixy="0" ixz="0" iyy="0.010" iyz="0" izz="0.008"/></inertial></link>
+  <link name="left_s3"><inertial><origin xyz="0 0 -0.06" rpy="0 0 0"/><mass value="1.15"/><inertia ixx="0.010" ixy="0" ixz="0" iyy="0.010" iyz="0" izz="0.008"/></inertial><collision><origin xyz="0 0 0.15" rpy="0 0 0"/><geometry><cylinder radius="0.040" length="0.19"/></geometry></collision></link>
+  <link name="left_elbow"><inertial><origin xyz="0 0 -0.10" rpy="0 0 0"/><mass value="0.85"/><inertia ixx="0.008" ixy="0" ixz="0" iyy="0.008" iyz="0" izz="0.007"/></inertial></link>
+  <link name="left_w1"><inertial><origin xyz="0 0 -0.02" rpy="0 0 0"/><mass value="0.62"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial><collision><origin xyz="0 0 0.14" rpy="0 0 0"/><geometry><cylinder radius="0.034" length="0.17"/></geometry></collision></link>
+  <link name="left_w2"><inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="0.32"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial></link>
+  <link name="left_w3"><inertial><origin xyz="0 0 -0.03" rpy="0 0 0"/><mass value="0.28"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial></link>
+  <link name="left_hand_tcp"><inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="0.45"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial><collision><origin xyz="0 0 0" rpy="0 0 0"/><geometry><sphere radius="0.038"/></geometry></collision></link>
 
   <joint name="left_shoulder_pitch" type="revolute">
     <parent link="torso_link"/><child link="left_s1"/>
@@ -45,9 +50,14 @@
     <origin xyz="0 0 -0.09" rpy="0 0 0"/>
   </joint>
 
-  <link name="right_s1"/><link name="right_s2"/><link name="right_s3"/>
-  <link name="right_elbow"/><link name="right_w1"/><link name="right_w2"/><link name="right_w3"/>
-  <link name="right_hand_tcp"/>
+  <link name="right_s1"><inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="1.05"/><inertia ixx="0.010" ixy="0" ixz="0" iyy="0.010" iyz="0" izz="0.008"/></inertial></link>
+  <link name="right_s2"><inertial><origin xyz="0 0 -0.10" rpy="0 0 0"/><mass value="0.95"/><inertia ixx="0.010" ixy="0" ixz="0" iyy="0.010" iyz="0" izz="0.008"/></inertial></link>
+  <link name="right_s3"><inertial><origin xyz="0 0 -0.06" rpy="0 0 0"/><mass value="1.15"/><inertia ixx="0.010" ixy="0" ixz="0" iyy="0.010" iyz="0" izz="0.008"/></inertial><collision><origin xyz="0 0 0.15" rpy="0 0 0"/><geometry><cylinder radius="0.040" length="0.19"/></geometry></collision></link>
+  <link name="right_elbow"><inertial><origin xyz="0 0 -0.10" rpy="0 0 0"/><mass value="0.85"/><inertia ixx="0.008" ixy="0" ixz="0" iyy="0.008" iyz="0" izz="0.007"/></inertial></link>
+  <link name="right_w1"><inertial><origin xyz="0 0 -0.02" rpy="0 0 0"/><mass value="0.62"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial><collision><origin xyz="0 0 0.14" rpy="0 0 0"/><geometry><cylinder radius="0.034" length="0.17"/></geometry></collision></link>
+  <link name="right_w2"><inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="0.32"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial></link>
+  <link name="right_w3"><inertial><origin xyz="0 0 -0.03" rpy="0 0 0"/><mass value="0.28"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial></link>
+  <link name="right_hand_tcp"><inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="0.45"/><inertia ixx="0.006" ixy="0" ixz="0" iyy="0.006" iyz="0" izz="0.006"/></inertial><collision><origin xyz="0 0 0" rpy="0 0 0"/><geometry><sphere radius="0.038"/></geometry></collision></link>
 
   <joint name="right_shoulder_pitch" type="revolute">
     <parent link="torso_link"/><child link="right_s1"/>

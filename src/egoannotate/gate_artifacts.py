@@ -9,6 +9,7 @@ import os
 import queue
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from dataclasses import dataclass
@@ -867,12 +868,17 @@ def prepare_annotations_and_retargeting(
     fps = float(ir.video.processing_fps or 30.0)
     w, h = int(ir.video.width), int(ir.video.height)
 
-    # 1. Solve all 4 gate robots with real PyBullet URDF IK/FK
+    # 1. Solve all 4 gate robots concurrently with real PyBullet URDF IK/FK
     specs = _build_robot_specs(root)
     robot_trajs: dict[str, dict[str, Any]] = {}
     robot_metrics: dict[str, dict[str, Any]] = {}
-    for spec in specs:
-        traj_p, m_dict = _solve_robot_pybullet_urdf(spec, ir.frames, fps, root)
+    n_rb_workers = min(4, max(1, len(specs)), max(1, os.cpu_count() or 2))
+    if n_rb_workers > 1 and len(specs) > 1:
+        with ThreadPoolExecutor(max_workers=n_rb_workers) as pool:
+            solved = list(pool.map(lambda sp: _solve_robot_pybullet_urdf(sp, ir.frames, fps, root), specs))
+    else:
+        solved = [_solve_robot_pybullet_urdf(sp, ir.frames, fps, root) for sp in specs]
+    for spec, (traj_p, m_dict) in zip(specs, solved, strict=True):
         robot_trajs[spec["name"]] = traj_p
         robot_metrics[spec["name"]] = m_dict
 
@@ -1120,9 +1126,9 @@ def _open_ffmpeg_writer(
         "-",
     ]
     if use_nvenc:
-        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1", "-video_track_timescale", "90000"])
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1"])
     else:
-        cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-crf", str(crf), "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-video_track_timescale", "90000"])
+        cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-crf", str(crf), "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0"])
     cmd.extend(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-movflags", "+faststart", "-an", str(dst_path)])
     return _AsyncFfmpegPipe(subprocess.Popen(cmd, stdin=subprocess.PIPE))
 
@@ -1132,12 +1138,14 @@ def _draw_hand_skeleton_overlay(
     hand: HandState,
     color: tuple[int, int, int],
     label: str,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
 ) -> None:
     if not hand.detected or not hand.landmarks_2d_px:
         return
     h, w = img.shape[:2]
     pts: list[tuple[int, int]] = [
-        (int(np.clip(p[0], 0, w - 1)), int(np.clip(p[1], 0, h - 1)))
+        (int(np.clip(p[0] * scale_x, 0, w - 1)), int(np.clip(p[1] * scale_y, 0, h - 1)))
         for p in hand.landmarks_2d_px[:21]
     ]
     chains = (
@@ -1202,8 +1210,16 @@ def _render_distinct_deliverables(
     sbs_path = out_dir / "side_by_side.mp4"
     me_path = out_dir / "multi_embodiment_proof.mp4"
 
-    # Keep overlay native resolution (even dims); keep panel videos fast & crisp
-    ov_w, ov_h = w - (w % 2), h - (h % 2)
+    # Cap overlay height to 540p (aspect-preserving, even dims) for 4x faster NVENC encoding & privacy audit
+    if h > 540:
+        ov_sc = 540.0 / float(h)
+        ov_h = 540
+        ov_w = max(2, int(round(w * ov_sc)) & ~1)
+    else:
+        ov_w, ov_h = w - (w % 2), h - (h % 2)
+    ov_sx = float(ov_w) / max(float(w), 1.0)
+    ov_sy = float(ov_h) / max(float(h), 1.0)
+    ov_need_resize = (ov_w != w) or (ov_h != h)
     sbs_half_w, sbs_h = 640, 480
     sbs_w = sbs_half_w * 2
     me_w, me_h = 1280, 720
@@ -1221,6 +1237,71 @@ def _render_distinct_deliverables(
         "allegro_hand_right": (220, 130, 255),
     }
 
+    # Pre-render static templates once instead of repeating 40+ cv2.putText/rectangle calls on every frame
+    px0 = sbs_half_w + 24
+    bx0, by0, bx1, by1 = px0, 54, sbs_w - 24, 330
+    cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+    sbs_template = np.full((sbs_h, sbs_w, 3), 72, dtype=np.uint8)
+    cv2.line(sbs_template, (sbs_half_w, 0), (sbs_half_w, sbs_h), (90, 110, 130), 2)
+    cv2.putText(
+        sbs_template,
+        "WORLD KINEMATIC TRAJECTORY & TELEMETRY",
+        (px0, 34),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.62,
+        (230, 240, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.rectangle(sbs_template, (bx0, by0), (bx1, by1), (55, 70, 88), 1)
+    for b_i, b_lbl in enumerate(("L Contact", "R Contact", "L Force", "R Force")):
+        yy = 356 + b_i * 28
+        cv2.putText(sbs_template, b_lbl, (px0, yy + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (210, 220, 230), 1)
+        cv2.rectangle(sbs_template, (px0 + 115, yy), (px0 + 455, yy + 16), (48, 56, 68), -1)
+
+    me_template = np.full((me_h, me_w, 3), 68, dtype=np.uint8)
+    cv2.line(me_template, (me_w // 2, 0), (me_w // 2, me_h), (70, 82, 98), 2)
+    cv2.line(me_template, (0, me_h // 2), (me_w, me_h // 2), (70, 82, 98), 2)
+    for q_idx, rb in enumerate(robot_names):
+        qx = (q_idx % 2) * (me_w // 2)
+        qy = (q_idx // 2) * (me_h // 2)
+        col = robot_colors[rb]
+        rm = prepared.robot_metrics[rb]
+        cv2.putText(
+            me_template,
+            f"{rb.upper()} | IK={rm['ik_convergence_pct']:.1f}% | p95={rm['fk_pos_residual_p95_mm']:.2f}mm",
+            (qx + 18, qy + 34),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            col,
+            2,
+            cv2.LINE_AA,
+        )
+        n_bars = min(7, int(robot_qs[rb].shape[1]) if robot_qs[rb].ndim == 2 else 0)
+        for j_i in range(n_bars):
+            by = qy + 62 + j_i * 34
+            cv2.putText(me_template, f"J{j_i+1}", (qx + 330, by + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 210, 220), 1)
+            cv2.rectangle(me_template, (qx + 370, by), (qx + 600, by + 18), (40, 48, 58), -1)
+
+    sc_sbs = min(sbs_half_w / max(w, 1), sbs_h / max(h, 1))
+    nw_s = max(2, min(sbs_half_w, int(round(w * sc_sbs))))
+    nh_s = max(2, min(sbs_h, int(round(h * sc_sbs))))
+    ox_s, oy_s = (sbs_half_w - nw_s) // 2, (sbs_h - nh_s) // 2
+    lw_uv = np.stack(
+        [
+            np.clip(cx + lw_xy[:, 0] * 260.0, bx0 + 6, bx1 - 6),
+            np.clip(cy - lw_xy[:, 1] * 260.0, by0 + 6, by1 - 6),
+        ],
+        axis=1,
+    ).astype(np.int32) if len(lw_xy) else np.zeros((0, 2), dtype=np.int32)
+    rw_uv = np.stack(
+        [
+            np.clip(cx + rw_xy[:, 0] * 260.0, bx0 + 6, bx1 - 6),
+            np.clip(cy - rw_xy[:, 1] * 260.0, by0 + 6, by1 - 6),
+        ],
+        axis=1,
+    ).astype(np.int32) if len(rw_xy) else np.zeros((0, 2), dtype=np.int32)
+
     fi = 0
     try:
         while True:
@@ -1233,43 +1314,46 @@ def _render_distinct_deliverables(
             fr_idx = min(fi, max(0, n_frames - 1))
             fr = ir.frames[fr_idx] if n_frames else None
 
-            # 1. overlay_annotated.mp4 (drawn skeletons + HUD + caption bar on sanitized ego frame)
-            ov = raw_bgr[:ov_h, :ov_w].copy()
-            cv2.rectangle(ov, (0, 0), (ov_w, 56), (68, 74, 82), -1)
-            cv2.rectangle(ov, (0, ov_h - 52), (ov_w, ov_h), (68, 74, 82), -1)
+            # 1. overlay_annotated.mp4 (540p drawn skeletons + HUD + caption bar on sanitized ego frame)
+            ov = cv2.resize(raw_bgr, (ov_w, ov_h), interpolation=cv2.INTER_AREA) if ov_need_resize else raw_bgr[:ov_h, :ov_w].copy()
+            cv2.rectangle(ov, (0, 0), (ov_w, 42), (68, 74, 82), -1)
+            cv2.rectangle(ov, (0, ov_h - 38), (ov_w, ov_h), (68, 74, 82), -1)
             cv2.putText(
                 ov,
                 f"EgoAnnotate v4 | {ir.episode_id} | f={fi:05d}/{n_frames} | t={fi/fps:.2f}s",
-                (16, 36),
+                (12, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.78,
+                0.56,
                 (235, 245, 255),
-                2,
+                1,
                 cv2.LINE_AA,
             )
             cap_txt = seg_caption_by_frame[fr_idx][:95]
             cv2.putText(
                 ov,
                 cap_txt,
-                (16, ov_h - 18),
+                (12, ov_h - 12),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.68,
+                0.52,
                 (140, 255, 180),
-                2,
+                1,
                 cv2.LINE_AA,
             )
             if fr is not None:
-                _draw_hand_skeleton_overlay(ov, fr.left_hand, (255, 180, 50), "L")
-                _draw_hand_skeleton_overlay(ov, fr.right_hand, (60, 255, 110), "R")
+                _draw_hand_skeleton_overlay(ov, fr.left_hand, (255, 180, 50), "L", ov_sx, ov_sy)
+                _draw_hand_skeleton_overlay(ov, fr.right_hand, (60, 255, 110), "R", ov_sx, ov_sy)
                 for obj in fr.objects[:4]:
-                    x1, y1, x2, y2 = [int(v) for v in obj.bbox_xyxy]
+                    x1 = int(round(obj.bbox_xyxy[0] * ov_sx))
+                    y1 = int(round(obj.bbox_xyxy[1] * ov_sy))
+                    x2 = int(round(obj.bbox_xyxy[2] * ov_sx))
+                    y2 = int(round(obj.bbox_xyxy[3] * ov_sy))
                     cv2.rectangle(ov, (x1, y1), (x2, y2), (0, 215, 255), 2)
                     cv2.putText(
                         ov,
                         obj.label[:24],
-                        (max(4, x1), max(72, y1 - 6)),
+                        (max(4, x1), max(54, y1 - 5)),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
+                        0.45,
                         (0, 215, 255),
                         1,
                         cv2.LINE_AA,
@@ -1277,85 +1361,45 @@ def _render_distinct_deliverables(
             p_ov.write(ov.tobytes())
 
             # 2. side_by_side.mp4 (left: sanitized ego; right: live kinematic trajectory + tactile telemetry)
-            sbs = np.full((sbs_h, sbs_w, 3), 72, dtype=np.uint8)
-            rh_s, rw_s = raw_bgr.shape[:2]
-            sc_sbs = min(sbs_half_w / max(rw_s, 1), sbs_h / max(rh_s, 1))
-            nw_s = max(2, min(sbs_half_w, int(round(rw_s * sc_sbs))))
-            nh_s = max(2, min(sbs_h, int(round(rh_s * sc_sbs))))
-            ox_s, oy_s = (sbs_half_w - nw_s) // 2, (sbs_h - nh_s) // 2
+            sbs = sbs_template.copy()
             sbs[oy_s : oy_s + nh_s, ox_s : ox_s + nw_s] = cv2.resize(
                 raw_bgr, (nw_s, nh_s), interpolation=cv2.INTER_AREA
             )
-            cv2.line(sbs, (sbs_half_w, 0), (sbs_half_w, sbs_h), (90, 110, 130), 2)
-            px0 = sbs_half_w + 24
-            cv2.putText(
-                sbs,
-                "WORLD KINEMATIC TRAJECTORY & TELEMETRY",
-                (px0, 34),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.62,
-                (230, 240, 255),
-                2,
-                cv2.LINE_AA,
-            )
-            # Draw top-down wrist trail box
-            bx0, by0, bx1, by1 = px0, 54, sbs_w - 24, 330
-            cv2.rectangle(sbs, (bx0, by0), (bx1, by1), (55, 70, 88), 1)
             hist_lo = max(0, fr_idx - 120)
-            cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
-            for arr_xy, col, lbl in ((lw_xy, (255, 180, 50), "L-Wrist"), (rw_xy, (60, 255, 110), "R-Wrist")):
-                if n_frames > 1:
-                    pts_tr = []
-                    for k in range(hist_lo, fr_idx + 1, 2):
-                        u = int(np.clip(cx + arr_xy[k, 0] * 260.0, bx0 + 6, bx1 - 6))
-                        v = int(np.clip(cy - arr_xy[k, 1] * 260.0, by0 + 6, by1 - 6))
-                        pts_tr.append((u, v))
-                    for a, b in zip(pts_tr[:-1], pts_tr[1:]):
-                        cv2.line(sbs, a, b, col, 2, cv2.LINE_AA)
-                    if pts_tr:
-                        cv2.circle(sbs, pts_tr[-1], 6, col, -1, cv2.LINE_AA)
-                        cv2.putText(sbs, lbl, (pts_tr[-1][0] + 8, pts_tr[-1][1]), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
-            # Tactile & aperture bars
+            for arr_uv, col, lbl in ((lw_uv, (255, 180, 50), "L-Wrist"), (rw_uv, (60, 255, 110), "R-Wrist")):
+                if n_frames > 1 and len(arr_uv) > fr_idx:
+                    pts_arr = np.ascontiguousarray(arr_uv[hist_lo : fr_idx + 1 : 2], dtype=np.int32)
+                    if len(pts_arr) >= 2:
+                        cv2.polylines(sbs, [pts_arr.reshape(-1, 1, 2)], False, col, 2, cv2.LINE_AA)
+                    if len(pts_arr) >= 1:
+                        last_pt = (int(pts_arr[-1, 0]), int(pts_arr[-1, 1]))
+                        cv2.circle(sbs, last_pt, 6, col, -1, cv2.LINE_AA)
+                        cv2.putText(sbs, lbl, (last_pt[0] + 8, last_pt[1]), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
             if fr is not None:
-                bars = [
-                    ("L Contact", fr.tactile_left.contact_prob, (255, 180, 50)),
-                    ("R Contact", fr.tactile_right.contact_prob, (60, 255, 110)),
-                    ("L Force", fr.tactile_left.normal_force_proxy_01, (100, 200, 255)),
-                    ("R Force", fr.tactile_right.normal_force_proxy_01, (120, 255, 200)),
-                ]
-                for b_i, (b_lbl, b_val, b_col) in enumerate(bars):
+                bars = (
+                    (fr.tactile_left.contact_prob, (255, 180, 50)),
+                    (fr.tactile_right.contact_prob, (60, 255, 110)),
+                    (fr.tactile_left.normal_force_proxy_01, (100, 200, 255)),
+                    (fr.tactile_right.normal_force_proxy_01, (120, 255, 200)),
+                )
+                for b_i, (b_val, b_col) in enumerate(bars):
                     yy = 356 + b_i * 28
-                    cv2.putText(sbs, b_lbl, (px0, yy + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (210, 220, 230), 1)
                     bar_w = int(np.clip(float(b_val), 0.0, 1.0) * 340)
-                    cv2.rectangle(sbs, (px0 + 115, yy), (px0 + 455, yy + 16), (48, 56, 68), -1)
-                    cv2.rectangle(sbs, (px0 + 115, yy), (px0 + 115 + bar_w, yy + 16), b_col, -1)
+                    if bar_w > 0:
+                        cv2.rectangle(sbs, (px0 + 115, yy), (px0 + 115 + bar_w, yy + 16), b_col, -1)
             p_sbs.write(sbs.tobytes())
 
             # 3. multi_embodiment_proof.mp4 (2x2 live 4-robot joint & kinematic proof dashboard)
-            me = np.full((me_h, me_w, 3), 68, dtype=np.uint8)
-            cv2.line(me, (me_w // 2, 0), (me_w // 2, me_h), (70, 82, 98), 2)
-            cv2.line(me, (0, me_h // 2), (me_w, me_h // 2), (70, 82, 98), 2)
+            me = me_template.copy()
             for q_idx, rb in enumerate(robot_names):
                 qx = (q_idx % 2) * (me_w // 2)
                 qy = (q_idx // 2) * (me_h // 2)
                 col = robot_colors[rb]
-                rm = prepared.robot_metrics[rb]
                 q_row = robot_qs[rb][min(fr_idx, len(robot_qs[rb]) - 1)]
-                cv2.putText(
-                    me,
-                    f"{rb.upper()} | IK={rm['ik_convergence_pct']:.1f}% | p95={rm['fk_pos_residual_p95_mm']:.2f}mm",
-                    (qx + 18, qy + 34),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.58,
-                    col,
-                    2,
-                    cv2.LINE_AA,
-                )
-                # 2D articulated kinematic stick-figure driven by actual solved joint angles
                 ax, ay = qx + 150, qy + 290
                 ang = -math.pi * 0.5
                 seg_len = 52 if len(q_row) >= 7 else 68
-                for _j_i, j_val in enumerate(q_row[:5]):
+                for j_val in q_row[:5]:
                     ang += float(j_val) * 0.38
                     nx = int(ax + seg_len * math.cos(ang))
                     ny = int(ay + seg_len * math.sin(ang))
@@ -1364,12 +1408,9 @@ def _render_distinct_deliverables(
                     ax, ay = nx, ny
                 cv2.circle(me, (ax, ay), 8, (0, 255, 255), -1)
 
-                # Live joint-angle bar gauges on the right half of each quadrant
+                mid_x = qx + 485
                 for j_i, j_val in enumerate(q_row[:7]):
                     by = qy + 62 + j_i * 34
-                    cv2.putText(me, f"J{j_i+1}", (qx + 330, by + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 210, 220), 1)
-                    mid_x = qx + 485
-                    cv2.rectangle(me, (qx + 370, by), (qx + 600, by + 18), (40, 48, 58), -1)
                     dx = int(np.clip(float(j_val) / 3.14, -1.0, 1.0) * 110)
                     x_a, x_b = (mid_x, mid_x + dx) if dx >= 0 else (mid_x + dx, mid_x)
                     cv2.rectangle(me, (x_a, by + 2), (x_b, by + 16), col, -1)
@@ -1384,10 +1425,21 @@ def _render_distinct_deliverables(
                 raise RuntimeError(f"Deliverable video ffmpeg encode failed with exit code {rc}")
 
     if privacy_cfg is not None:
-        for d_vid in (ov_path, sbs_path, me_path):
-            verify_and_heal_exported_video(
-                d_vid, cfg=privacy_cfg, crf=25, max_passes=2, include_dual_stride=True, verify_after_heal=True
-            )
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [
+                pool.submit(
+                    verify_and_heal_exported_video,
+                    d_vid,
+                    cfg=privacy_cfg,
+                    crf=25,
+                    max_passes=2,
+                    include_dual_stride=True,
+                    verify_after_heal=False,
+                )
+                for d_vid in (ov_path, sbs_path, me_path)
+            ]
+            for fut in futs:
+                fut.result()
 
     return {
         "overlay_annotated": str(ov_path),

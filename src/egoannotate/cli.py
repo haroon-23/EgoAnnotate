@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ from src.egoannotate.registry import REGISTRY
 
 _PLUGIN_MODULES = (
     "src.egoannotate.geometry_world",
+    "src.egoannotate.slam_gpu",
     "src.egoannotate.gpu_backends_v4",
     "src.egoannotate.perception_hands",
     "src.egoannotate.perception_hands_rtmw",
@@ -32,7 +34,8 @@ _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 
 def _discover_videos(directory: Path, *, recursive: bool = True) -> list[Path]:
     it = directory.rglob("*") if recursive else directory.glob("*")
-    return sorted(p for p in it if p.is_file() and p.suffix.lower() in _VIDEO_EXTS)
+    _EXTRA_CAM_SUFFIXES = (".ego_right", "_ego_right", ".wrist_left", "_wrist_left", ".wrist_right", "_wrist_right", ".overhead", "_overhead")
+    return [vp for vp in (sorted(p for p in it if p.is_file() and p.suffix.lower() in _VIDEO_EXTS)) if not any(vp.stem.lower().endswith(sfx) for sfx in _EXTRA_CAM_SUFFIXES)]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -45,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Process a complete video end-to-end (frames 0..N-1).")
     p_run.add_argument("video", type=Path)
     p_run.add_argument("--out", type=Path, required=True)
-    p_run.add_argument("--profile", default="auto", choices=["auto", "cpu_smoke", "gpu_prod"])
+    p_run.add_argument("--profile", default="auto", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"])
     p_run.add_argument("--config", type=Path, default=None)
     p_run.add_argument("--tactile", type=Path, default=None, help="Optional hardware tactile CSV/HDF5 stream.")
     p_run.add_argument("--calibration", type=Path, default=None, help="Optional calibrated camera intrinsics YAML.")
@@ -53,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--imu", type=Path, default=None, help="Optional synchronized hardware IMU CSV/JSONL stream.")
     p_run.add_argument("--consent-manifest", type=Path, default=None, help="DPDP/GDPR consent manifest JSON.")
     p_run.add_argument("--episode-id", default=None)
+    p_run.add_argument("--export-tier", default="full", choices=["minimal", "standard", "full"])
+    p_run.add_argument("--strict-no-fallback", action="store_true")
     p_run.add_argument("--no-qa", action="store_true")
 
     p_batch = sub.add_parser("batch", help="Enqueue a directory of videos into SQLite queue and process.")
@@ -67,12 +72,17 @@ def build_parser() -> argparse.ArgumentParser:
         "batch-gpu",
         help="Run persistent multi-GPU worker pool with 6-state ledger, DLQ retry, and optional LeRobot v3 sharding.",
     )
-    p_bgpu.add_argument("input_dir", type=Path)
+    p_bgpu.add_argument("input_dir", type=str, help="Local directory/video or cloud URI (s3://, r2://, gs://, file://).")
     p_bgpu.add_argument("--out", type=Path, required=True)
-    p_bgpu.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod"])
+    p_bgpu.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"])
     p_bgpu.add_argument("--max-gpus", type=int, default=None)
     p_bgpu.add_argument("--shard-lerobot", action="store_true")
     p_bgpu.add_argument("--consent-manifest", type=Path, default=None)
+    p_bgpu.add_argument("--export-tier", default="full", choices=["minimal", "standard", "full"])
+    p_bgpu.add_argument("--stage-major", action="store_true")
+    p_bgpu.add_argument("--max-clip-s", type=float, default=None)
+    p_bgpu.add_argument("--strict-no-fallback", action="store_true")
+    p_bgpu.add_argument("--cloud-out", type=str, default=None, help="Optional s3://, r2://, gs://, or file:// destination URI.")
 
     p_ray = sub.add_parser(
         "ray-batch",
@@ -80,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ray.add_argument("input_dir", type=Path)
     p_ray.add_argument("--out", type=Path, required=True)
-    p_ray.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod"])
+    p_ray.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"])
     p_ray.add_argument("--concurrency", type=int, default=2)
     p_ray.add_argument("--no-shard", action="store_true")
 
@@ -125,7 +135,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--allow-uncalibrated-sim", action="store_true")
     p_rep.add_argument("--export-npz", type=Path, default=None, help="Save approved 100 Hz float64 trajectory .npz.")
 
+    p_sg = sub.add_parser("scaffold-gold", help="Generate blind G18 gold_set.json and G05 chirality_labels.csv templates.")
+    p_sg.add_argument("runs_dir", type=Path); p_sg.add_argument("--out-gold", type=Path, default=Path("data/gold_set_template.json"))
+    p_sg.add_argument("--out-csv", type=Path, default=Path("data/chirality_labels_template.csv")); p_sg.add_argument("--samples-per-episode", type=int, default=20)
+    p_bg = sub.add_parser("benchmark-gold", help="Evaluate an episode against a blind human-labelled gold set (G05/G18).")
+    p_bg.add_argument("episode_dir", type=Path); p_bg.add_argument("--gold", type=Path, required=True)
+    p_sy = sub.add_parser("sync-cloud", help="Sync a local dataset directory to s3://, r2://, gs://, or file:// with SHA-256 manifest.")
+    p_sy.add_argument("local_dir", type=Path); p_sy.add_argument("--dest", required=True); p_sy.add_argument("--dry-run", action="store_true")
+    p_gv2 = sub.add_parser("export-groot-v2", help="Losslessly bridge a LeRobot v3.0 dataset into GR00T N1.7 v2.1 layout.")
+    p_gv2.add_argument("lerobot_v3_dir", type=Path); p_gv2.add_argument("--out", type=Path, required=True)
+    p_urdf = sub.add_parser("onboard-urdf", help="Audit any customer robot URDF, emit embodiment YAML & certify via 240 Hz PyBullet.")
+    p_urdf.add_argument("urdf_path", type=Path); p_urdf.add_argument("--name", default=None)
+    p_urdf.add_argument("--out-yaml", type=Path, default=None); p_urdf.add_argument("--table-z", type=float, default=0.0)
+    p_ab = sub.add_parser("audit-bundle", help="Generate tamper-evident AUDIT_CERTIFICATE.json & AUDIT_SUMMARY.md across G01-G21.")
+    p_ab.add_argument("target_dir", type=Path); p_ab.add_argument("--gold", type=Path, default=None)
+    p_ab.add_argument("--labels-csv", type=Path, default=None); p_ab.add_argument("--commercial-strict", action="store_true")
+    p_ab.add_argument("--smoke-train", action="store_true")
     sub.add_parser("audit-licenses", help="Print JSON commercial license audit of all registered plugins.")
+    sub.add_parser("doctor", help="Run pre-flight environment, GPU, FFmpeg/NVENC, URDF, and license diagnostics.")
     return p
 
 
@@ -134,7 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command == "run":
-        report = annotate_video(
+        import os as _os
+        _prev_tier = _os.environ.get("EGOANNOTATE_EXPORT_TIER")
+        _prev_snf = _os.environ.get("EGOANNOTATE_STRICT_NO_FALLBACK")
+        if args.export_tier != "full":
+            _os.environ["EGOANNOTATE_EXPORT_TIER"] = args.export_tier
+        if args.strict_no_fallback:
+            _os.environ["EGOANNOTATE_STRICT_NO_FALLBACK"] = "1"
+        try:
+            report = annotate_video(
             args.video,
             args.out,
             profile=args.profile,
@@ -145,8 +180,17 @@ def main(argv: list[str] | None = None) -> int:
             imu_path=args.imu,
             consent_manifest_path=args.consent_manifest,
             episode_id=args.episode_id,
-            generate_qa_artifacts=not args.no_qa,
+            generate_qa_artifacts=(not args.no_qa) and (args.export_tier != "minimal"),
         )
+        finally:
+            if _prev_tier is None:
+                _os.environ.pop("EGOANNOTATE_EXPORT_TIER", None)
+            else:
+                _os.environ["EGOANNOTATE_EXPORT_TIER"] = _prev_tier
+            if _prev_snf is None:
+                _os.environ.pop("EGOANNOTATE_STRICT_NO_FALLBACK", None)
+            else:
+                _os.environ["EGOANNOTATE_STRICT_NO_FALLBACK"] = _prev_snf
         print(json.dumps(report, indent=2))
         return 0
 
@@ -162,6 +206,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "batch-gpu":
+        from src.egoannotate.cloud_io import download_cloud_uri_to_local, is_cloud_uri, sync_directory_to_cloud
+        if is_cloud_uri(str(args.input_dir)):
+            dl_info = download_cloud_uri_to_local(str(args.input_dir), args.out / "_cloud_ingest")
+            args.input_dir = Path(dl_info["local_dir"])
+        else:
+            args.input_dir = Path(args.input_dir)
         import os as _os
         if args.consent_manifest is not None:
             _os.environ["EGOANNOTATE_CONSENT_MANIFEST"] = str(args.consent_manifest.resolve())
@@ -170,6 +220,11 @@ def main(argv: list[str] | None = None) -> int:
             out_root=args.out,
             profile=args.profile,
             max_gpus=args.max_gpus,
+            stage_major=args.stage_major,
+            export_tier=args.export_tier,
+            preflight_media=True,
+            max_clip_s=args.max_clip_s,
+            strict_no_fallback=args.strict_no_fallback,
         )
         summary = orch.run_videos(mp4s)
         payload: dict[str, object] = {"episodes": summary}
@@ -183,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
                     ledger_path=orch.ledger.db_path,
                 )
         print(json.dumps(payload, indent=2))
+        if args.cloud_out:
+            sync_directory_to_cloud(args.out, str(args.cloud_out), dry_run=False)
         return 0
 
     if args.command == "ray-batch":
@@ -250,11 +307,79 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["approved_for_execution"] else 1
 
+    if args.command == "scaffold-gold":
+        from src.egoannotate.gold_benchmark import scaffold_blind_gold_templates
+        eps = sorted(p.parent for p in args.runs_dir.rglob("run_report.json"))
+        print(json.dumps(scaffold_blind_gold_templates(eps, args.out_gold, args.out_csv, samples_per_episode=args.samples_per_episode), indent=2)); return 0
+    if args.command == "benchmark-gold":
+        from src.egoannotate.gold_benchmark import evaluate_episode_against_gold
+        res = evaluate_episode_against_gold(args.episode_dir, args.gold); print(json.dumps(res, indent=2)); return 0 if res.get("calibrated") else 1
+    if args.command == "sync-cloud":
+        from src.egoannotate.cloud_io import sync_directory_to_cloud
+        print(json.dumps(sync_directory_to_cloud(args.local_dir, args.dest, dry_run=args.dry_run), indent=2)); return 0
+    if args.command == "export-groot-v2":
+        from src.egoannotate.groot_bridge import export_groot_v2_bridge
+        res = export_groot_v2_bridge(args.lerobot_v3_dir, args.out)
+        print(json.dumps(res, indent=2)); return 0 if res["modality_validation"]["passed"] else 1
+    if args.command == "onboard-urdf":
+        from src.egoannotate.urdf_onboarding import onboard_custom_urdf
+        res = onboard_custom_urdf(args.urdf_path, embodiment_name=args.name, out_yaml=args.out_yaml, table_z_m=args.table_z)
+        print(json.dumps(res, indent=2)); return 0 if res["onboard_certified"] else 1
+    if args.command == "audit-bundle":
+        from src.egoannotate.audit_bundle import generate_audit_bundle
+        cert = generate_audit_bundle(args.target_dir, gold_json=args.gold, labels_csv=args.labels_csv, commercial_strict=args.commercial_strict, run_smoke_train=args.smoke_train)
+        print(json.dumps({"automated_audit_passed": cert["automated_audit_passed"], "hard_failures": cert["hard_failures"], "human_gold_calibration": cert["human_gold_calibration"]}, indent=2))
+        return 0 if cert["automated_audit_passed"] else 1
     if args.command == "audit-licenses":
         for mod_name in _PLUGIN_MODULES:
             importlib.import_module(mod_name)
         print(json.dumps({"backends": REGISTRY.audit_table()}, indent=2))
         return 0
+
+    if args.command == "doctor":
+        import shutil
+        import xml.etree.ElementTree as ET
+        import torch
+        from src.egoannotate.privacy_v3 import probe_nvenc_available
+
+        for mod_name in _PLUGIN_MODULES:
+            importlib.import_module(mod_name)
+        ort_providers: list[str] = []
+        try:
+            import onnxruntime as ort
+            ort_providers = list(ort.get_available_providers())
+        except ImportError:
+            pass
+        urdf_checks: dict[str, dict[str, Any]] = {}
+        for up in sorted(Path("configs/embodiments_v3/urdfs").glob("*.urdf")):
+            root_el = ET.parse(up).getroot()
+            links = root_el.findall("link")
+            with_in = sum(1 for lk in links if lk.find("inertial") is not None)
+            urdf_checks[up.name] = {"links": len(links), "links_with_inertial": with_in}
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        cuda_ok = bool(torch.cuda.is_available())
+        diag = {
+            "python": sys.version.split()[0],
+            "torch": torch.__version__,
+            "cuda_available": cuda_ok,
+            "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if cuda_ok else [],
+            "ort_providers": ort_providers,
+            "ffmpeg": ffmpeg_bin,
+            "ffprobe": ffprobe_bin,
+            "h264_nvenc": bool(probe_nvenc_available(ffmpeg_bin)) if ffmpeg_bin else False,
+            "optional_backends": {
+                mod: (importlib.util.find_spec(mod) is not None)
+                for mod in ("pybullet", "mujoco", "rtmlib", "moge", "sam2", "qwen_vl_utils", "rapidocr_onnxruntime", "lerobot")
+            },
+            "urdfs": urdf_checks,
+            "commercial_backends_count": sum(1 for b in REGISTRY.audit_table() if b["commercial_ok"]),
+            "healthy": bool(ffmpeg_bin and ffprobe_bin and importlib.util.find_spec("pybullet") is not None),
+        }
+        from src.egoannotate.video_io import probe_gpu_video_decoders
+        diag["gpu_video_decoders"] = probe_gpu_video_decoders()
+        print(json.dumps(diag, indent=2))
+        return 0 if diag["healthy"] else 1
 
     return 1
 

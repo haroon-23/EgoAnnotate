@@ -82,6 +82,7 @@ class MonocularWorldVO:
         self.tracking_ok_count = 0
         self.total_frames = 0
         self.loop_closures_applied = 0
+        self.loop_closure_edges: list[tuple[int, int, tuple[float, float, float]]] = []
         self._unit_step_m = 0.015
 
     def _prep_gray(self, bgr: np.ndarray) -> np.ndarray:
@@ -91,13 +92,14 @@ class MonocularWorldVO:
             small = bgr
         return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-    def _detect_features(self, gray: np.ndarray) -> np.ndarray | None:
+    def _detect_features(self, gray: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray | None:
         return cv2.goodFeaturesToTrack(
             gray,
-            maxCorners=self.cfg.vo_max_features,
+            maxCorners=min(int(self.cfg.vo_max_features), 400),
             qualityLevel=0.012,
-            minDistance=7,
+            minDistance=8,
             blockSize=7,
+            mask=valid_mask,
         )
 
     def _triangulate_sparse(
@@ -153,9 +155,12 @@ class MonocularWorldVO:
             return False
 
         matched_kf: _KeyframeRecord | None = None
-        for kf in self._keyframes:
-            if frame_idx - kf.frame_idx < 150 or kf.descriptors is None:
-                continue
+        eligible = [kf for kf in self._keyframes if frame_idx - kf.frame_idx >= 150 and kf.descriptors is not None]
+        if len(eligible) > 60:
+            step_kf = max(1, len(eligible) // 60)
+            eligible = eligible[::step_kf]
+        for kf in eligible:
+            assert kf.descriptors is not None
             matches = self._bf.match(desc, kf.descriptors)
             good = [m for m in matches if m.distance < 34]
             if len(good) >= 35:
@@ -176,12 +181,13 @@ class MonocularWorldVO:
         if matched_kf is not None:
             drift_vec = matched_kf.pos_world_m - self._pos_w
             if float(np.linalg.norm(drift_vec)) < 1.5:
+                self.loop_closure_edges.append((matched_kf.frame_idx, frame_idx, (0.0, 0.0, 0.0)))
                 self._pos_w = self._pos_w + 0.30 * drift_vec
                 self.loop_closures_applied += 1
                 return True
         return False
 
-    def step(self, bgr: np.ndarray, frame_idx: int, chunk_id: int, dt_s: float) -> CameraWorldPose:
+    def step(self, bgr: np.ndarray, frame_idx: int, chunk_id: int, dt_s: float, dynamic_mask: np.ndarray | None = None) -> CameraWorldPose:
         self.total_frames += 1
         gray = self._prep_gray(bgr)
 
@@ -199,8 +205,14 @@ class MonocularWorldVO:
                 loop_closure_adjusted=False,
             )
 
+        static_mask: np.ndarray | None = None
+        if dynamic_mask is not None and dynamic_mask.size > 0:
+            dm = cv2.resize(dynamic_mask.astype(np.uint8), (self._w_vo, self._h_vo), interpolation=cv2.INTER_NEAREST)
+            static_mask = np.where(dm > 0, 0, 255).astype(np.uint8)
+            if int(np.count_nonzero(static_mask)) < int(0.15 * self._w_vo * self._h_vo):
+                static_mask = None
         if self._prev_pts is None or len(self._prev_pts) < 80:
-            self._prev_pts = self._detect_features(self._prev_gray)
+            self._prev_pts = self._detect_features(self._prev_gray, valid_mask=static_mask)
 
         tracking_ok = False
         inliers = 0
@@ -229,6 +241,15 @@ class MonocularWorldVO:
                 )
                 p0 = p0[in_frame]
                 p1 = p1[in_frame]
+                if static_mask is not None and len(p1) >= 24:
+                    ix0 = np.clip(np.round(p0[:, 0]).astype(np.int32), 0, self._w_vo - 1)
+                    iy0 = np.clip(np.round(p0[:, 1]).astype(np.int32), 0, self._h_vo - 1)
+                    ix1 = np.clip(np.round(p1[:, 0]).astype(np.int32), 0, self._w_vo - 1)
+                    iy1 = np.clip(np.round(p1[:, 1]).astype(np.int32), 0, self._h_vo - 1)
+                    bg_keep = (static_mask[iy0, ix0] > 0) & (static_mask[iy1, ix1] > 0)
+                    if int(np.sum(bg_keep)) >= 12:
+                        p0 = p0[bg_keep]
+                        p1 = p1[bg_keep]
                 if len(p0) >= 12:
                     tracked_p1 = p1
                     flow_mag = np.linalg.norm(p1 - p0, axis=1)
@@ -237,16 +258,21 @@ class MonocularWorldVO:
                         tracking_ok = True
                         inliers = len(p0)
                     else:
+                        if len(p0) > 200:
+                            step_pts = max(1, len(p0) // 200)
+                            p0_r, p1_r = p0[::step_pts][:200], p1[::step_pts][:200]
+                        else:
+                            p0_r, p1_r = p0, p1
                         e_mat, emask = cv2.findEssentialMat(
-                            p1,
-                            p0,
+                            p1_r,
+                            p0_r,
                             self._k_vo,
                             method=cv2.RANSAC,
-                            prob=0.999,
+                            prob=0.995,
                             threshold=1.8,
                         )
                         if e_mat is not None and e_mat.shape == (3, 3):
-                            inliers, r_rel, t_rel, _ = cv2.recoverPose(e_mat, p1, p0, self._k_vo, mask=emask)
+                            inliers, r_rel, t_rel, _ = cv2.recoverPose(e_mat, p1_r, p0_r, self._k_vo, mask=emask)
                             if inliers >= 10 and np.all(np.isfinite(r_rel)) and np.all(np.isfinite(t_rel)):
                                 rot_angle_deg = float(np.degrees(np.linalg.norm(Rotation.from_matrix(r_rel).as_rotvec())))
                                 if rot_angle_deg <= 18.0:
@@ -313,10 +339,7 @@ class MonocularWorldVO:
             unc = 12.0 if not is_cal else 9.0
             is_metric = False
 
-        table_z: float | None = None
-        if len(self.sparse_world_points) >= 20:
-            zs = np.array([p[2] for p in self.sparse_world_points], dtype=np.float64)
-            table_z = round(float(np.percentile(zs, 20)), 4)
+        table_z = estimate_worksurface_plane_z(self.sparse_world_points)
 
         return ScaleProvenance(
             scale_meters_per_unit=1.0,
@@ -391,6 +414,7 @@ def register_objects_to_world(
     weights_license="N/A",
     requires_gpu=False,
     notes="CPU-safe 6-DoF Essential-Matrix VO with pure-rotation fallback & ORB loop-closure.",
+    license_url="https://github.com/opencv/opencv/blob/4.x/LICENSE",
 )
 def build_opencv_vo(cfg: GeometryConfig, intrinsics: CameraIntrinsicsModel) -> MonocularWorldVO:
     return MonocularWorldVO(cfg=cfg, intrinsics=intrinsics)
@@ -403,6 +427,7 @@ def build_opencv_vo(cfg: GeometryConfig, intrinsics: CameraIntrinsicsModel) -> M
     weights_license="MIT",
     requires_gpu=True,
     notes="GPU production Deep Patch Visual Odometry (Princeton-VL DPVO, MIT).",
+    license_url="https://github.com/princeton-vl/DPVO/blob/main/LICENSE",
 )
 def build_dpvo_mit(**_kwargs: Any) -> Any:
     return {"backend": "dpvo", "license": "MIT", "requires_cuda": True}
@@ -415,6 +440,7 @@ def build_dpvo_mit(**_kwargs: Any) -> Any:
     weights_license="BSD-3-Clause",
     requires_gpu=True,
     notes="GPU production dense bundle-adjustment SLAM (Princeton-VL DROID-SLAM, BSD-3-Clause).",
+    license_url="https://github.com/princeton-vl/DROID-SLAM/blob/main/LICENSE",
 )
 def build_droid_slam_bsd(**_kwargs: Any) -> Any:
     return {"backend": "droid_slam", "license": "BSD-3-Clause", "requires_cuda": True}
@@ -427,6 +453,7 @@ def build_droid_slam_bsd(**_kwargs: Any) -> Any:
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="Commercially-safe Small variant ONLY (Apache-2.0). Base/Large/Giant excluded (CC-BY-NC).",
+    license_url="https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf",
 )
 def build_dav2_small_apache(**_kwargs: Any) -> Any:
     return {"model_id": "depth-anything/Depth-Anything-V2-Small-hf", "license": "Apache-2.0"}
@@ -434,3 +461,74 @@ def build_dav2_small_apache(**_kwargs: Any) -> Any:
 
 def _unused_math_helper() -> float:
     return math.tau
+
+
+def build_dynamic_hand_mask(
+    shape_hw: tuple[int, int],
+    left_hand: HandState | None,
+    right_hand: HandState | None,
+    *,
+    pad_px: int = 28,
+) -> np.ndarray | None:
+    """Create uint8 mask (255 = moving hand region) to keep VO locked onto static background."""
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    mask = np.zeros((h, w), dtype=np.uint8)
+    any_drawn = False
+    for hd in (left_hand, right_hand):
+        if hd is None or not hd.detected or not hd.landmarks_2d_px:
+            continue
+        pts = np.asarray(hd.landmarks_2d_px, dtype=np.float32)
+        x1 = max(0, int(np.min(pts[:, 0])) - pad_px)
+        y1 = max(0, int(np.min(pts[:, 1])) - pad_px)
+        x2 = min(w, int(np.max(pts[:, 0])) + pad_px)
+        y2 = min(h, int(np.max(pts[:, 1])) + pad_px)
+        if x2 > x1 and y2 > y1:
+            mask[y1:y2, x1:x2] = 255
+            any_drawn = True
+    return mask if any_drawn else None
+
+
+def compute_ego_gravity_frame_pose(
+    cam_pose: CameraWorldPose,
+    hand: HandState,
+) -> dict[str, list[float]]:
+    """Compute head-translation-invariant gravity-aligned ego frame (camera/ego_gravity/world separation)."""
+    r_wc = Rotation.from_quat(cam_pose.quat_xyzw_world).as_matrix()
+    # Extract camera yaw around world Z so ego_gravity keeps world gravity Z-up while removing head pan/walk drift
+    fwd_w = r_wc @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    yaw = math.atan2(float(fwd_w[1]), float(fwd_w[0])) if math.hypot(float(fwd_w[0]), float(fwd_w[1])) > 1e-5 else 0.0
+    r_ego_w = Rotation.from_euler("z", -yaw).as_matrix()
+    p_cam = np.asarray(hand.wrist_pos_cam_m, dtype=np.float64)
+    p_ego_grav = r_ego_w @ (r_wc @ p_cam)
+    return {
+        "camera_frame_m": [round(float(v), 5) for v in p_cam],
+        "ego_gravity_frame_m": [round(float(v), 5) for v in p_ego_grav],
+        "world_frame_m": list(hand.wrist_pos_world_m),
+    }
+
+
+def estimate_worksurface_plane_z(
+    sparse_world_points: list[list[float]],
+    hand_world_positions: list[list[float]] | None = None,
+) -> float | None:
+    """Auto-estimate horizontal worksurface elevation z_table_m from sparse 3D points & hand support."""
+    zs: list[float] = []
+    if sparse_world_points:
+        pts = np.asarray(sparse_world_points, dtype=np.float64)
+        if pts.ndim == 2 and pts.shape[1] >= 3 and len(pts) >= 15:
+            z_vals = pts[:, 2]
+            z_vals = z_vals[np.isfinite(z_vals)]
+            if z_vals.size >= 15:
+                # Dominant lower support band (15th-35th percentile median)
+                lo, hi = np.percentile(z_vals, [15, 35])
+                band = z_vals[(z_vals >= lo) & (z_vals <= hi)]
+                if band.size >= 5:
+                    zs.append(float(np.median(band)))
+    if hand_world_positions:
+        hp = np.asarray(hand_world_positions, dtype=np.float64)
+        if hp.ndim == 2 and hp.shape[1] >= 3 and len(hp) >= 10:
+            hz = hp[:, 2]
+            hz = hz[np.isfinite(hz)]
+            if hz.size >= 10:
+                zs.append(float(np.percentile(hz, 10)) - 0.05)
+    return round(float(np.median(zs)), 4) if zs else None

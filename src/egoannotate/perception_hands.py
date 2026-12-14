@@ -397,6 +397,7 @@ class MediaPipeUpperBodyTracker:
     weights_license="Apache-2.0",
     requires_gpu=False,
     notes="Default commercially-safe 21-joint hand tracker (no MANO dependency).",
+    license_url="https://github.com/google-ai-edge/mediapipe/blob/master/LICENSE",
 )
 def build_mediapipe_hands(
     cfg: PerceptionConfig,
@@ -413,6 +414,7 @@ def build_mediapipe_hands(
     weights_license="Apache-2.0",
     requires_gpu=False,
     notes="Default commercially-safe upper-body & arm pose tracker.",
+    license_url="https://github.com/google-ai-edge/mediapipe/blob/master/LICENSE",
 )
 def build_mediapipe_pose() -> MediaPipeUpperBodyTracker:
     return MediaPipeUpperBodyTracker()
@@ -426,6 +428,7 @@ def build_mediapipe_pose() -> MediaPipeUpperBodyTracker:
     commercial_ok=False,
     requires_gpu=True,
     notes="Quarantined non-commercial plugin (MANO license restricts commercial use). OFF by default.",
+    license_url="https://mano.is.tue.mpg.de/license.html",
 )
 def build_hamer_optional(**_kwargs: Any) -> Any:
     raise RuntimeError("HaMeR/MANO optional plugin requires external HaMeR install and explicit non-commercial opt-in.")

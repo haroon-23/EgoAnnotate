@@ -68,13 +68,15 @@ def _derive_hand_tactile_proxy(
 
     contact_prob = float(
         np.clip(
-            (0.45 if in_hand_obj else 0.0) + 0.35 * prox_score + 0.25 * aperture_closed + 0.20 * mean_curl,
+            (0.36 if in_hand_obj else 0.0) + 0.32 * prox_score + 0.18 * aperture_closed + 0.22 * mean_curl,
             0.0,
             0.96,
         )
     )
-    if not in_hand_obj and min_obj_dist > 0.14 and mean_curl < 0.45:
-        contact_prob *= 0.25
+    if not in_hand_obj:
+        dist_ramp = float(np.clip((0.18 - min_obj_dist) / 0.08, 0.0, 1.0))
+        curl_ramp = float(np.clip((mean_curl - 0.35) / 0.20, 0.0, 1.0))
+        contact_prob *= 0.25 + 0.75 * max(dist_ramp, curl_ramp)
 
     zones = []
     for i in range(5):
@@ -155,6 +157,17 @@ def populate_rgb_tactile_proxies(frames: list[FrameAnnotation], cfg: TactileConf
             dt_s,
             cfg,
         )
+    if len(frames) >= 9:
+        kernel = np.ones(9, dtype=np.float64) / 9.0
+        for side in ("left", "right"):
+            raw_p = np.array(
+                [(fr.tactile_left if side == "left" else fr.tactile_right).contact_prob for fr in frames],
+                dtype=np.float64,
+            )
+            smooth_p = np.convolve(np.pad(raw_p, 4, mode="edge"), kernel, mode="valid")
+            for fr, val in zip(frames, smooth_p):
+                ch = fr.tactile_left if side == "left" else fr.tactile_right
+                ch.contact_prob = round(float(np.clip(val, 0.0, 0.96)), 4)
 
 
 def ingest_external_tactile_stream(

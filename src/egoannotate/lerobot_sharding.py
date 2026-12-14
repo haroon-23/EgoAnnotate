@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -64,15 +66,51 @@ def _concat_mp4_files(mp4_paths: list[Path], dst_mp4: Path, target_fps: float | 
 
 
 
-class _StreamingArrayStats:
-    """Exact float64 Chan/Welford parallel accumulator for O(1) RAM global dataset stats."""
+def _letterbox_mp4_to_resolution(
+    src_mp4: Path,
+    dst_mp4: Path,
+    width: int,
+    height: int,
+    target_fps: float,
+) -> None:
+    from src.egoannotate.privacy_v3 import probe_nvenc_available
 
-    def __init__(self) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary required for resolution standardization.")
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+    )
+    use_nvenc = probe_nvenc_available(ffmpeg)
+    enc_args = (
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "22"]
+        if use_nvenc
+        else ["-c:v", "libx264", "-preset", "superfast", "-crf", "22"]
+    )
+    cmd = [
+        ffmpeg, "-y", "-loglevel", "error", "-i", str(src_mp4.resolve()),
+        "-vf", vf, "-vsync", "passthrough",
+        *enc_args, "-bf", "0", "-g", "15", "-pix_fmt", "yuv420p",
+        "-video_track_timescale", "90000", "-an", str(dst_mp4),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg letterbox failed on {src_mp4.name}: {res.stderr[-400:]}")
+
+
+class _StreamingArrayStats:
+    """Exact float64 Chan/Welford parallel accumulator + bounded-RAM reservoir quantiles (q01/q99)."""
+
+    def __init__(self, max_reservoir: int = 8192) -> None:
         self.count: int = 0
         self.vmin: np.ndarray | None = None
         self.vmax: np.ndarray | None = None
         self.mean: np.ndarray | None = None
         self.m2: np.ndarray | None = None
+        self._max_buf: int = max(256, int(max_reservoir))
+        self._sample_buf: np.ndarray | None = None
+        self._rng = np.random.default_rng(42)
 
     def update(self, arr: np.ndarray) -> None:
         if arr.size == 0:
@@ -83,6 +121,18 @@ class _StreamingArrayStats:
         n_b = int(f.shape[0])
         if n_b == 0:
             return
+        sub = f if n_b <= 1024 else f[np.linspace(0, n_b - 1, 1024, dtype=int)]
+        prev_buf = self._sample_buf
+        if prev_buf is None:
+            next_buf = sub[: self._max_buf].copy()
+        else:
+            merged = np.concatenate([prev_buf, sub], axis=0)
+            if merged.shape[0] > self._max_buf:
+                keep = self._rng.choice(merged.shape[0], size=self._max_buf, replace=False)
+                next_buf = merged[keep]
+            else:
+                next_buf = merged
+        self._sample_buf = next_buf
         b_min = np.min(f, axis=0)
         b_max = np.max(f, axis=0)
         b_mean = np.mean(f, axis=0)
@@ -105,13 +155,18 @@ class _StreamingArrayStats:
 
     def to_dict(self) -> dict[str, Any]:
         if self.count == 0 or self.mean is None or self.m2 is None or self.vmin is None or self.vmax is None:
-            return {"min": [], "max": [], "mean": [], "std": [], "count": [0]}
+            return {"min": [], "max": [], "mean": [], "std": [], "q01": [], "q99": [], "count": [0]}
         std = np.sqrt(np.maximum(self.m2 / float(self.count), 0.0))
+        buf = self._sample_buf
+        q01 = np.percentile(buf, 1, axis=0) if (buf is not None and len(buf) > 0) else self.vmin
+        q99 = np.percentile(buf, 99, axis=0) if (buf is not None and len(buf) > 0) else self.vmax
         return {
             "min": [round(float(v), 6) for v in self.vmin],
             "max": [round(float(v), 6) for v in self.vmax],
             "mean": [round(float(v), 6) for v in self.mean],
             "std": [round(float(v), 6) for v in std],
+            "q01": [round(float(v), 6) for v in q01],
+            "q99": [round(float(v), 6) for v in q99],
             "count": [int(self.count)],
         }
 
@@ -170,16 +225,78 @@ def pack_sharded_lerobot_v3(
     shard_idx = 0
     shard_tables: list[pa.Table] = []
     shard_videos: list[Path] = []
+    extra_cam_keys: list[str] = []
+    dropped_extra_cam_keys: set[str] = set()
+    shard_extra_videos: dict[str, list[Path]] = {}
     shard_frames = 0
     shard_video_cursor_s = 0.0
     shard_video_spec: tuple[int, int, int] | None = None
     global_frame_cursor = 0
     base_info: dict[str, Any] | None = None
     dataset_fps: float = 30.0
+    _res_set: set[tuple[int, int]] = set()
+    _eligible_mp4s: list[Path] = []
+    _ref_fps: float | None = None
+    for _ep_d in sorted(episode_dirs):
+        _rp = _ep_d / "run_report.json"
+        _lr = _ep_d / "lerobot_v3"
+        _pq = _lr / "data" / "chunk-000" / "file-000.parquet"
+        _mp4 = _lr / "videos" / "observation.images.ego" / "chunk-000" / "file-000.mp4"
+        _inf = _lr / "meta" / "info.json"
+        if not (_rp.exists() and _pq.exists() and _mp4.exists() and _inf.exists()):
+            continue
+        try:
+            _r = json.loads(_rp.read_text(encoding="utf-8"))
+            _inf_d = json.loads(_inf.read_text(encoding="utf-8"))
+            _priv = _r.get("privacy_audit", {})
+            _qs = float(_r.get("quality", {}).get("robot_readiness_score", 0.0))
+            _vd = str(_r.get("quality", {}).get("verdict", "QUARANTINE"))
+            if not _priv.get("privacy_pass", False) or int(_priv.get("verified_unblurred_faces", 0)) > 0:
+                continue
+            if _vd == "QUARANTINE" or _qs < float(min_quality_score):
+                continue
+            _efps = float(_inf_d.get("fps") or _r.get("video", {}).get("processing_fps") or 30.0)
+            if _ref_fps is None:
+                _ref_fps = _efps
+            elif abs(_efps - _ref_fps) / max(_ref_fps, 1e-6) > 0.02:
+                continue
+            _w = int(_r.get("video", {}).get("width", 0))
+            _h = int(_r.get("video", {}).get("height", 0))
+            if _w > 0 and _h > 0:
+                _res_set.add((_w, _h))
+                _eligible_mp4s.append(_mp4)
+        except (OSError, ValueError, KeyError):
+            pass
+    canonical_wh: tuple[int, int] | None = None
+    if len(_res_set) > 1:
+        med_ar = float(np.median([float(rw) / max(float(rh), 1.0) for rw, rh in _res_set]))
+        canonical_wh = (1280, 720) if med_ar >= 1.0 else (720, 1280)
+    norm_vid_dir = staging / "_norm_videos"
+    pre_norm_map: dict[Path, Path] = {}
+    if canonical_wh is not None:
+        from src.egoannotate.privacy_v3 import probe_nvenc_available
+
+        norm_vid_dir.mkdir(parents=True, exist_ok=True)
+        norm_jobs: list[tuple[Path, Path]] = []
+        for idx_n, _mp4 in enumerate(_eligible_mp4s):
+            dst_n = norm_vid_dir / f"ep_{idx_n:05d}.mp4"
+            norm_jobs.append((_mp4, dst_n))
+            pre_norm_map[_mp4] = dst_n
+        lb_fps = float(_ref_fps) if (_ref_fps and _ref_fps > 0) else 30.0
+        max_lb = 2 if probe_nvenc_available() else min(4, max(1, os.cpu_count() or 2))
+        if len(norm_jobs) > 1 and max_lb > 1:
+            cw, ch = canonical_wh
+            with ThreadPoolExecutor(max_workers=max_lb) as lb_pool:
+                list(lb_pool.map(lambda pair: _letterbox_mp4_to_resolution(pair[0], pair[1], cw, ch, lb_fps), norm_jobs))
+        else:
+            cw, ch = canonical_wh
+            for src_n, dst_n in norm_jobs:
+                _letterbox_mp4_to_resolution(src_n, dst_n, cw, ch, lb_fps)
 
     chunks_size_eff = max(1, int(chunks_size))
     stats_acc: dict[str, _StreamingArrayStats] = {
         "observation.state": _StreamingArrayStats(),
+        "observation.state_ego_gravity": _StreamingArrayStats(),
         "action": _StreamingArrayStats(),
         "action.canonical_delta": _StreamingArrayStats(),
         "action.chunk_relative_se3": _StreamingArrayStats(),
@@ -189,7 +306,7 @@ def pack_sharded_lerobot_v3(
     per_episode_stats: list[dict[str, Any]] = []
 
     def _flush_shard() -> None:
-        nonlocal shard_idx, shard_tables, shard_videos, shard_frames, shard_video_cursor_s, shard_video_spec
+        nonlocal shard_idx, shard_tables, shard_videos, shard_extra_videos, shard_frames, shard_video_cursor_s, shard_video_spec
         if not shard_tables:
             return
         c_idx, f_idx = divmod(shard_idx, chunks_size_eff)
@@ -198,8 +315,17 @@ def pack_sharded_lerobot_v3(
         s_data_dir.mkdir(parents=True, exist_ok=True)
         s_vid_dir.mkdir(parents=True, exist_ok=True)
         combined = pa.concat_tables(shard_tables, promote_options="default")
-        pq.write_table(combined, s_data_dir / f"file-{f_idx:03d}.parquet")
+        pq.write_table(combined, s_data_dir / f"file-{f_idx:03d}.parquet", compression="zstd")
         _concat_mp4_files(shard_videos, s_vid_dir / f"file-{f_idx:03d}.mp4", target_fps=dataset_fps)
+        for ex_vk in list(extra_cam_keys):
+            ex_list = shard_extra_videos.get(ex_vk) or []
+            if len(ex_list) == len(shard_videos):
+                ex_dir = staging / "videos" / ex_vk / f"chunk-{c_idx:03d}"
+                ex_dir.mkdir(parents=True, exist_ok=True)
+                _concat_mp4_files(ex_list, ex_dir / f"file-{f_idx:03d}.mp4", target_fps=dataset_fps)
+            else:
+                dropped_extra_cam_keys.add(ex_vk)
+        shard_extra_videos = {k: [] for k in extra_cam_keys}
         shard_idx += 1
         shard_tables = []
         shard_videos = []
@@ -234,6 +360,11 @@ def pack_sharded_lerobot_v3(
             if base_info is None:
                 base_info = ep_info
                 dataset_fps = ep_fps
+                extra_cam_keys = sorted(
+                    fk for fk, fmeta in (ep_info.get("features") or {}).items()
+                    if fk != "observation.images.ego" and isinstance(fmeta, dict) and fmeta.get("dtype") == "video"
+                )
+                shard_extra_videos = {k: [] for k in extra_cam_keys}
             elif abs(ep_fps - dataset_fps) / max(dataset_fps, 1e-6) > 0.02:
                 skipped.append(
                     {
@@ -249,8 +380,8 @@ def pack_sharded_lerobot_v3(
                 continue
 
             cur_spec = (
-                int(rep.get("video", {}).get("width", 0)),
-                int(rep.get("video", {}).get("height", 0)),
+                int(canonical_wh[0]) if canonical_wh is not None else int(rep.get("video", {}).get("width", 0)),
+                int(canonical_wh[1]) if canonical_wh is not None else int(rep.get("video", {}).get("height", 0)),
                 round(float(rep.get("video", {}).get("processing_fps", 30.0))),
             )
             if shard_frames > 0 and (
@@ -349,6 +480,18 @@ def pack_sharded_lerobot_v3(
                     "videos/observation.images.ego/to_timestamp": round(shard_video_cursor_s + dur_s, 6),
                     "robot_readiness_score": q_score,
                     "quality_verdict": verdict,
+                    "sim_replay_ready": bool(rep.get("robot_replay", {}).get("sim_replay_ready", False)),
+                    "vla_training_ready": bool(rep.get("robot_replay", {}).get("vla_training_ready", False)),
+                    "privacy_pass": bool(priv.get("privacy_pass", False)),
+                    "verified_unblurred_faces": int(priv.get("verified_unblurred_faces", 0)),
+                    "frames_blurred": int(priv.get("frames_blurred", 0)),
+                    "any_hand_valid_ratio": float(
+                        rep.get("hand_stats", {}).get(
+                            "any_hand_valid_ratio",
+                            rep.get("quality", {}).get("dimensions", {}).get("hand_visibility", 0.0),
+                        )
+                    ),
+                    "consent_status": str(rep.get("consent_audit", {}).get("status", "unconfigured_external_required")),
                     "environment_tag": str(rep.get("language", {}).get("environment_tag", "general_workspace")),
                     "domain_taxonomy": str(rep.get("language", {}).get("domain_taxonomy", "general_manipulation")),
                     "depth_provenance": str(rep.get("depth_provenance", "estimated_metric_monocular")),
@@ -359,12 +502,25 @@ def pack_sharded_lerobot_v3(
                 accepted_manifests.append(vid_sha)
 
             shard_tables.append(pa.table(new_cols))
-            shard_videos.append(mp4_src)
+            for ex_vk in extra_cam_keys:
+                ex_src = lr_dir / "videos" / ex_vk / "chunk-000" / "file-000.mp4"
+                if ex_src.exists():
+                    shard_extra_videos.setdefault(ex_vk, []).append(ex_src)
+            if canonical_wh is not None:
+                norm_mp4 = pre_norm_map.get(mp4_src)
+                if norm_mp4 is None or not norm_mp4.exists():
+                    norm_mp4 = norm_vid_dir / f"ep_{ep_idx:05d}.mp4"
+                    _letterbox_mp4_to_resolution(mp4_src, norm_mp4, canonical_wh[0], canonical_wh[1], dataset_fps)
+                shard_videos.append(norm_mp4)
+            else:
+                shard_videos.append(mp4_src)
             shard_frames += ep_len
             shard_video_cursor_s += dur_s
             global_frame_cursor += ep_len
 
         _flush_shard()
+        if canonical_wh is not None:
+            shutil.rmtree(norm_vid_dir, ignore_errors=True)
 
         if not episode_rows or base_info is None:
             raise RuntimeError(f"No valid episodes passed QA/privacy gates to shard (skipped={len(skipped)}).")
@@ -437,10 +593,30 @@ def pack_sharded_lerobot_v3(
                         [r["videos/observation.images.ego/to_timestamp"] for r in episode_rows],
                         type=pa.float64(),
                     ),
+                    **{
+                        k_col: v_arr
+                        for ex_vk in [k for k in extra_cam_keys if k not in dropped_extra_cam_keys]
+                        for k_col, v_arr in (
+                            (f"videos/{ex_vk}/chunk_index", pa.array([r["videos/observation.images.ego/chunk_index"] for r in episode_rows], type=pa.int64())),
+                            (f"videos/{ex_vk}/file_index", pa.array([r["videos/observation.images.ego/file_index"] for r in episode_rows], type=pa.int64())),
+                            (f"videos/{ex_vk}/from_timestamp", pa.array([r["videos/observation.images.ego/from_timestamp"] for r in episode_rows], type=pa.float64())),
+                            (f"videos/{ex_vk}/to_timestamp", pa.array([r["videos/observation.images.ego/to_timestamp"] for r in episode_rows], type=pa.float64())),
+                        )
+                    },
                     "robot_readiness_score": pa.array(
                         [r["robot_readiness_score"] for r in episode_rows], type=pa.float32()
                     ),
                     "quality_verdict": pa.array([r["quality_verdict"] for r in episode_rows], type=pa.string()),
+                    "sim_replay_ready": pa.array([r["sim_replay_ready"] for r in episode_rows], type=pa.bool_()),
+                    "vla_training_ready": pa.array([r["vla_training_ready"] for r in episode_rows], type=pa.bool_()),
+                    "privacy_pass": pa.array([r["privacy_pass"] for r in episode_rows], type=pa.bool_()),
+                    "verified_unblurred_faces": pa.array(
+                        [r["verified_unblurred_faces"] for r in episode_rows], type=pa.int64()
+                    ),
+                    "any_hand_valid_ratio": pa.array(
+                        [r["any_hand_valid_ratio"] for r in episode_rows], type=pa.float32()
+                    ),
+                    "consent_status": pa.array([r["consent_status"] for r in episode_rows], type=pa.string()),
                     "environment_tag": pa.array([r["environment_tag"] for r in episode_rows], type=pa.string()),
                     "domain_taxonomy": pa.array([r["domain_taxonomy"] for r in episode_rows], type=pa.string()),
                     "depth_provenance": pa.array(
@@ -452,22 +628,42 @@ def pack_sharded_lerobot_v3(
         )
         (meta_dir / "episodes.jsonl").unlink(missing_ok=True)
 
+        total_chunks_eff = max(1, (shard_idx + chunks_size_eff - 1) // chunks_size_eff)
+        norm_meta = {
+            "mode": "aspect_preserving_letterbox" if canonical_wh is not None else "native_uniform",
+            "source_resolutions_wh": [[int(rw), int(rh)] for rw, rh in sorted(_res_set)],
+            "target_resolution_wh": (
+                [int(canonical_wh[0]), int(canonical_wh[1])]
+                if canonical_wh is not None
+                else ([[int(rw), int(rh)] for rw, rh in sorted(_res_set)][0] if _res_set else None)
+            ),
+            "cropped": False,
+            "distorted": False,
+        }
         info_out = json.loads(json.dumps(base_info))
         info_out.update(
             {
                 "codebase_version": "v3.0",
                 "fps": dataset_fps,
                 "chunks_size": chunks_size_eff,
+                "total_chunks": total_chunks_eff,
                 "total_episodes": len(episode_rows),
                 "total_frames": global_frame_cursor,
                 "total_tasks": len(tasks_sorted),
                 "total_subtasks": len(global_subtasks),
                 "total_shards": shard_idx,
+                "video_normalization": norm_meta,
             }
         )
         ego_feat = (info_out.get("features") or {}).get("observation.images.ego")
         if isinstance(ego_feat, dict) and isinstance(ego_feat.get("info"), dict):
             ego_feat["info"]["video.fps"] = dataset_fps
+            if canonical_wh is not None:
+                ego_feat["shape"] = [canonical_wh[1], canonical_wh[0], 3]
+        for dk in dropped_extra_cam_keys:
+            shutil.rmtree(staging / "videos" / dk, ignore_errors=True)
+            if isinstance(info_out.get("features"), dict):
+                info_out["features"].pop(dk, None)
         (meta_dir / "info.json").write_text(json.dumps(info_out, indent=2), encoding="utf-8")
 
         global_stats: dict[str, Any] = {}
@@ -480,6 +676,8 @@ def pack_sharded_lerobot_v3(
         first_mod = next((d / "lerobot_v3" / "meta" / "modality.json" for d in episode_dirs if (d / "lerobot_v3" / "meta" / "modality.json").exists()), None)
         if first_mod is not None:
             shutil.copy2(first_mod, meta_dir / "modality.json")
+        from src.egoannotate.groot_bridge import write_relative_stats_json
+        write_relative_stats_json(meta_dir.parent, horizon=16)
 
         batch_card = {
             "schema_version": "4.0.0",
@@ -487,10 +685,25 @@ def pack_sharded_lerobot_v3(
             "total_episodes": len(episode_rows),
             "total_frames": global_frame_cursor,
             "total_shards": shard_idx,
+            "total_chunks": total_chunks_eff,
+            "video_normalization": norm_meta,
             "skipped_episodes": skipped,
             "mean_robot_readiness_score": round(
                 float(np.mean([r["robot_readiness_score"] for r in episode_rows])), 4
             ),
+            "privacy_summary": {
+                "all_episodes_privacy_pass": all(r["privacy_pass"] for r in episode_rows),
+                "total_frames_blurred": int(sum(r["frames_blurred"] for r in episode_rows)),
+                "total_verified_unblurred_faces": int(sum(r["verified_unblurred_faces"] for r in episode_rows)),
+            },
+            "replay_summary": {
+                "episodes_sim_replay_ready": int(sum(1 for r in episode_rows if r["sim_replay_ready"])),
+                "episodes_vla_training_ready": int(sum(1 for r in episode_rows if r["vla_training_ready"])),
+                "total_episodes": len(episode_rows),
+            },
+            "consent_summary": {
+                "statuses": sorted({r["consent_status"] for r in episode_rows}),
+            },
         }
         (staging / "dataset_card.json").write_text(json.dumps(batch_card, indent=2), encoding="utf-8")
 

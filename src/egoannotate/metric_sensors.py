@@ -132,6 +132,8 @@ def fuse_metric_depth_stream(
     has_calibrated_intrinsics: bool,
     min_depth_m: float = 0.12,
     max_depth_m: float = 2.50,
+    img_width: int | None = None,
+    img_height: int | None = None,
 ) -> dict[str, Any]:
     """Anchor monocular 3D trajectories to hardware metric depth maps (RGB-D / calibrated stereo)."""
     src = Path(depth_path)
@@ -149,11 +151,13 @@ def fuse_metric_depth_stream(
             continue
         sampled_frames += 1
         dh, dw = dmap.shape[:2]
+        sx = (float(dw) / float(img_width)) if (img_width and img_width > 0) else 1.0
+        sy = (float(dh) / float(img_height)) if (img_height and img_height > 0) else 1.0
         for hand in (fr.left_hand, fr.right_hand):
             if not hand.detected or not hand.landmarks_2d_px or not hand.landmarks_3d_cam_m:
                 continue
-            u = int(np.clip(round(float(hand.landmarks_2d_px[0][0])), 0, dw - 1))
-            v = int(np.clip(round(float(hand.landmarks_2d_px[0][1])), 0, dh - 1))
+            u = int(np.clip(round(float(hand.landmarks_2d_px[0][0]) * sx), 0, dw - 1))
+            v = int(np.clip(round(float(hand.landmarks_2d_px[0][1]) * sy), 0, dh - 1))
             patch = dmap[max(0, v - 3) : min(dh, v + 4), max(0, u - 3) : min(dw, u + 4)]
             valid = patch[np.isfinite(patch) & (patch >= min_depth_m) & (patch <= max_depth_m)]
             z_mono = float(hand.wrist_pos_cam_m[2])
@@ -168,6 +172,8 @@ def fuse_metric_depth_stream(
         mad = float(np.median(np.abs(arr_r - scale_factor)))
         uncert_pct = float(np.clip((1.4826 * mad / max(scale_factor, 1e-6)) * 100.0, 0.5, 12.0))
         _rescale_frames_metric(frames, scale_factor)
+        if scale_prov.table_plane_z_world_m is not None:
+            scale_prov.table_plane_z_world_m = round(float(scale_prov.table_plane_z_world_m) * scale_factor, 4)
     else:
         # Depth stream present even without visible hands: trust sensor calibration scale directly.
         scale_factor = 1.0
@@ -270,6 +276,7 @@ def apply_hardware_imu_gravity_alignment(
             obj.pos_world_m = [round(float(v), 5) for v in op]
             obj.vel_world_mps = [round(float(v), 4) for v in ov]
 
+    scale_prov.gravity_vector_cam0 = [round(float(-c), 5) for c in up_meas]
     if scale_prov.is_calibrated_metric:
         scale_prov.depth_provenance = "calibrated_stereo_imu"
     return {

@@ -152,7 +152,7 @@ class GroundingDINOGPUDetector:
             and torch.cuda.is_available()
             and torch.cuda.get_device_properties(0).total_memory < 22 * (1024**3)
         ):
-            bs = min(bs, 2)
+            bs = min(bs, 4)
         use_amp = self.device == "cuda" and self.dtype != torch.float32
         post_fn = self.processor.post_process_grounded_object_detection
         sig_params = inspect.signature(post_fn).parameters

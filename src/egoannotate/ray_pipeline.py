@@ -96,8 +96,14 @@ class RayStreamingOrchestrator:
                     from src.egoannotate.pipeline_v3 import EgoAnnotateV3Pipeline
 
                     self.pipe = EgoAnnotateV3Pipeline(cfg=load_config(profile=profile))
+                    self._base_calib = self.pipe.cfg.geometry.calibration_yaml
+                    self._base_depth = self.pipe.cfg.geometry.metric_depth_path
+                    self._base_imu = self.pipe.cfg.geometry.imu_path
+                    self._base_tactile = self.pipe.cfg.tactile.external_tactile_path
 
                 def __call__(self, batch: dict[str, Any]) -> dict[str, Any]:
+                    from src.egoannotate.metric_sensors import discover_video_sensor_sidecars
+
                     statuses: list[str] = []
                     for mid, ep_id, vp_s, out_s, lp_s, dlq_s in zip(
                         batch["manifest_id"],
@@ -111,7 +117,18 @@ class RayStreamingOrchestrator:
                         dlq = DeadLetterQueue(Path(dlq_s))
                         ledger.transition(mid, "PERCEPTION", increment_attempts=True)
                         try:
-                            rep = self.pipe.run_video(Path(vp_s), Path(out_s), episode_id=ep_id)
+                            sidecars = discover_video_sensor_sidecars(Path(vp_s))
+                            self.pipe.cfg.geometry.calibration_yaml = sidecars["calibration_yaml"] or self._base_calib
+                            self.pipe.cfg.geometry.metric_depth_path = sidecars["metric_depth_path"] or self._base_depth
+                            self.pipe.cfg.geometry.imu_path = sidecars["imu_path"] or self._base_imu
+                            self.pipe.cfg.tactile.external_tactile_path = sidecars["external_tactile_path"] or self._base_tactile
+                            try:
+                                rep = self.pipe.run_video(Path(vp_s), Path(out_s), episode_id=ep_id)
+                            finally:
+                                self.pipe.cfg.geometry.calibration_yaml = self._base_calib
+                                self.pipe.cfg.geometry.metric_depth_path = self._base_depth
+                                self.pipe.cfg.geometry.imu_path = self._base_imu
+                                self.pipe.cfg.tactile.external_tactile_path = self._base_tactile
                             ledger.transition(
                                 mid,
                                 "VERIFIED",

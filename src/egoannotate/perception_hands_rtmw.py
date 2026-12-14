@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
 
@@ -229,6 +230,7 @@ class RTMWWholeBodyHandTracker:
             "left": OneEuroArrayFilter(cfg.one_euro_min_cutoff, cfg.one_euro_beta),
             "right": OneEuroArrayFilter(cfg.one_euro_min_cutoff, cfg.one_euro_beta),
         }
+        self._prev_z: dict[str, tuple[float, float]] = {}
 
         try:
             self._rtm_wholebody = _load_rtmw_wholebody_locked(self.device)
@@ -278,6 +280,14 @@ class RTMWWholeBodyHandTracker:
                 1.60,
             )
         )
+        prev_rec = self._prev_z.get(side)
+        if prev_rec is not None:
+            prev_ts, prev_z = prev_rec
+            dt_z = float(timestamp_s) - prev_ts
+            if 0.0 < dt_z <= 0.35:
+                max_dz = 1.8 * dt_z
+                z_est = float(np.clip(z_est, prev_z - max_dz, prev_z + max_dz))
+        self._prev_z[side] = (float(timestamp_s), z_est)
         xs = (kpts_21[:, 0] - cx) * z_est / fx
         ys = (kpts_21[:, 1] - cy) * z_est / fy
         zs = np.full(21, z_est, dtype=np.float32)
@@ -355,50 +365,83 @@ class RTMWWholeBodyHandTracker:
         if self._rtm_wholebody is not None:
             wb = self._rtm_wholebody
             h_im, w_im = bgr.shape[:2]
+            sc_work = 960.0 / float(w_im) if w_im > 960 else 1.0
+            if sc_work < 0.999:
+                w_wk = max(64, round(w_im * sc_work))
+                h_wk = max(64, round(h_im * sc_work))
+                work_img = cv2.resize(bgr, (w_wk, h_wk), interpolation=cv2.INTER_LINEAR)
+            else:
+                w_wk, h_wk = w_im, h_im
+                work_img = bgr
+
             if hasattr(wb, "det_model") and hasattr(wb, "pose_model"):
                 import os as _os
-                det_stride = max(1, int(_os.environ.get("EGOANNOTATE_RTMW_DET_STRIDE", "5")))
+                det_stride = max(1, int(_os.environ.get("EGOANNOTATE_RTMW_DET_STRIDE", "15")))
                 f_idx = int(getattr(self, "_rtmw_frame_idx", 0))
                 self._rtmw_frame_idx = f_idx + 1
                 cached_box = getattr(self, "_rtmw_cached_bbox", None)
                 used_cache = cached_box is not None and (f_idx % det_stride != 0)
                 if not used_cache:
-                    raw_boxes = wb.det_model(bgr)
+                    raw_boxes = wb.det_model(work_img)
+                    active_box = [0.0, 0.0, float(w_wk), float(h_wk)]
                     if raw_boxes is not None and len(raw_boxes) > 0:
-                        b0 = np.asarray(raw_boxes[0], dtype=np.float32).reshape(-1)[:4]
-                        px = 0.08 * max(1.0, float(b0[2] - b0[0]))
-                        py = 0.08 * max(1.0, float(b0[3] - b0[1]))
-                        active_box = [
-                            max(0.0, float(b0[0]) - px),
-                            max(0.0, float(b0[1]) - py),
-                            min(float(w_im), float(b0[2]) + px),
-                            min(float(h_im), float(b0[3]) + py),
-                        ]
-                    else:
-                        active_box = [0.0, 0.0, float(w_im), float(h_im)]
+                        # Prefer large lower-foreground person boxes (wearer) over distant upper-frame bystanders
+                        frame_area = max(float(w_wk * h_wk), 1.0)
+                        fg_boxes: list[tuple[float, np.ndarray]] = []
+                        for rb in raw_boxes:
+                            b = np.asarray(rb, dtype=np.float32).reshape(-1)[:4]
+                            bw = max(0.0, float(b[2] - b[0]))
+                            bh = max(0.0, float(b[3] - b[1]))
+                            area_f = (bw * bh) / frame_area
+                            y2_f = float(b[3]) / max(float(h_wk), 1.0)
+                            cy_f = 0.5 * (float(b[1]) + float(b[3])) / max(float(h_wk), 1.0)
+                            if area_f >= 0.28 and y2_f >= 0.78:
+                                ego_score = area_f * (1.4 if cy_f >= 0.48 else 0.8)
+                                fg_boxes.append((ego_score, b))
+                        if fg_boxes:
+                            b0 = max(fg_boxes, key=lambda x: x[0])[1]
+                            px = 0.12 * max(1.0, float(b0[2] - b0[0]))
+                            py = 0.12 * max(1.0, float(b0[3] - b0[1]))
+                            active_box = [
+                                max(0.0, float(b0[0]) - px),
+                                max(0.0, float(b0[1]) - py),
+                                min(float(w_wk), float(b0[2]) + px),
+                                min(float(h_wk), float(b0[3]) + py),
+                            ]
                     self._rtmw_cached_bbox: list[float] | None = active_box
                 else:
                     assert cached_box is not None
                     active_box = list(cached_box)
+                full_box = [0.0, 0.0, float(w_wk), float(h_wk)]
+                is_cropped = (
+                    (active_box[2] - active_box[0]) < 0.95 * float(w_wk)
+                    or (active_box[3] - active_box[1]) < 0.95 * float(h_wk)
+                )
                 try:
-                    kpts, scores = wb.pose_model(bgr, bboxes=[active_box])
+                    kpts, scores = wb.pose_model(work_img, bboxes=[active_box])
                 except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
                     kpts, scores = [], []
-                if used_cache and (kpts is None or len(kpts) == 0):
-                    self._rtmw_cached_bbox = None
+                low_hands = (
+                    kpts is None
+                    or len(kpts) == 0
+                    or scores is None
+                    or len(scores) == 0
+                    or (
+                        np.asarray(scores[0], dtype=np.float32).shape[0] >= 133
+                        and float(np.max(np.asarray(scores[0], dtype=np.float32)[91:133])) < 0.25
+                    )
+                )
+                if is_cropped and low_hands:
+                    self._rtmw_cached_bbox = full_box
                     try:
-                        kpts, scores = wb.pose_model(bgr, bboxes=[[0, 0, w_im, h_im]])
+                        kpts, scores = wb.pose_model(work_img, bboxes=[full_box])
                     except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
                         kpts, scores = [], []
-                elif used_cache and scores is not None and len(scores) > 0:
-                    sc0 = np.asarray(scores[0], dtype=np.float32)
-                    if sc0.shape[0] >= 133 and float(np.max(sc0[91:133])) < 0.20:
-                        self._rtmw_cached_bbox = None
             else:
-                kpts, scores = wb(bgr)
+                kpts, scores = wb(work_img)
                 if (kpts is None or len(kpts) == 0) and hasattr(wb, "pose_model"):
                     try:
-                        kpts, scores = wb.pose_model(bgr, bboxes=[[0, 0, w_im, h_im]])
+                        kpts, scores = wb.pose_model(work_img, bboxes=[[0.0, 0.0, float(w_wk), float(h_wk)]])
                     except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
                         kpts, scores = [], []
             if kpts is None or len(kpts) == 0:
@@ -408,6 +451,8 @@ class RTMWWholeBodyHandTracker:
                     UpperBodyState(detected=False),
                 )
             p_kpts = np.asarray(kpts[0], dtype=np.float32)
+            if sc_work < 0.999:
+                p_kpts = p_kpts / float(sc_work)
             p_scores = np.asarray(scores[0], dtype=np.float32)
             if p_kpts.shape[0] >= 133:
                 lh = self._lift_hand_2d_to_state(
@@ -441,7 +486,12 @@ class RTMWWholeBodyHandTracker:
     code_license="Apache-2.0",
     weights_license="Apache-2.0",
     requires_gpu=True,
-    notes="GPU ONNXRuntime/TensorRT RTMW 133-kpt whole-body & gloved-hand tracker (MediaPipe fallback).",
+    notes=(
+        "OpenMMLab RTMW 133-keypoint whole-body & 21-joint gloved-hand detector (Apache-2.0 code/weights, zero MANO). "
+        "Note: upstream cocktail14 checkpoint is trained on mixed public academic benchmarks — verify downstream commercial "
+        "dataset terms or select mediapipe_hands for strict single-vendor Apache-2.0 provenance."
+    ),
+    license_url="https://github.com/open-mmlab/mmpose/blob/main/LICENSE",
 )
 def build_rtmw_133_apache(
     cfg: PerceptionConfig,

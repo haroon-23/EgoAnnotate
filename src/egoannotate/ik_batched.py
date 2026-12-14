@@ -20,6 +20,37 @@ def has_pyroki_backend() -> bool:
     )
 
 
+def has_mink_backend() -> bool:
+    """Return True if optional MuJoCo Mink QP differential IK solver is installed."""
+    return (
+        importlib.util.find_spec("mink") is not None
+        and importlib.util.find_spec("mujoco") is not None
+    )
+
+
+def _quat_xyzw_to_rot_torch(quats: torch.Tensor) -> torch.Tensor:
+    """Convert batched (T, 4) xyzw quaternions into (T, 3, 3) rotation matrices."""
+    q = quats / torch.clamp(torch.linalg.norm(quats, dim=-1, keepdim=True), min=1e-8)
+    x, y, z, w = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    r00 = 1.0 - 2.0 * (y * y + z * z)
+    r01 = 2.0 * (x * y - z * w)
+    r02 = 2.0 * (x * z + y * w)
+    r10 = 2.0 * (x * y + z * w)
+    r11 = 1.0 - 2.0 * (x * x + z * z)
+    r12 = 2.0 * (y * z - x * w)
+    r20 = 2.0 * (x * z - y * w)
+    r21 = 2.0 * (y * z + x * w)
+    r22 = 1.0 - 2.0 * (x * x + y * y)
+    return torch.stack(
+        [
+            torch.stack([r00, r01, r02], dim=-1),
+            torch.stack([r10, r11, r12], dim=-1),
+            torch.stack([r20, r21, r22], dim=-1),
+        ],
+        dim=1,
+    )
+
+
 def _rpy_to_rot_np(rpy: Sequence[float]) -> np.ndarray:
     r, p, y = float(rpy[0]), float(rpy[1]), float(rpy[2])
     cr, sr = math.cos(r), math.sin(r)
@@ -197,6 +228,56 @@ def _fk_and_jacobian_torch(
     return pos, jac
 
 
+def _fk_and_6dof_jacobian_torch(
+    j_types: list[str],
+    origins_t: list[torch.Tensor],
+    rot_origins_t: list[torch.Tensor],
+    axes_t: list[torch.Tensor],
+    actuated_idx: list[int],
+    q: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Batched 6-DoF SE(3) forward kinematics + linear/angular geometric Jacobians."""
+    t_len = q.shape[0]
+    dof = q.shape[1]
+    dev = q.device
+    dtype = q.dtype
+
+    pos = torch.zeros((t_len, 3), device=dev, dtype=dtype)
+    rot = torch.eye(3, device=dev, dtype=dtype).unsqueeze(0).expand(t_len, 3, 3).clone()
+
+    act_map = {joint_i: dof_i for dof_i, joint_i in enumerate(actuated_idx)}
+    joint_pos_list: list[torch.Tensor] = [torch.zeros((t_len, 3), device=dev, dtype=dtype)] * dof
+    joint_axis_list: list[torch.Tensor] = [torch.zeros((t_len, 3), device=dev, dtype=dtype)] * dof
+    joint_prismatic: list[bool] = [False] * dof
+
+    for idx, jtype in enumerate(j_types):
+        p_off = torch.einsum("tij,j->ti", rot, origins_t[idx])
+        pos = pos + p_off
+        rot = torch.matmul(rot, rot_origins_t[idx].unsqueeze(0))
+
+        if idx in act_map:
+            d_i = act_map[idx]
+            world_axis = torch.einsum("tij,j->ti", rot, axes_t[idx])
+            joint_pos_list[d_i] = pos.clone()
+            joint_axis_list[d_i] = world_axis
+            if jtype == "prismatic":
+                joint_prismatic[d_i] = True
+                pos = pos + world_axis * q[:, d_i : d_i + 1]
+            else:
+                r_j = _rodrigues_batch(axes_t[idx], q[:, d_i])
+                rot = torch.matmul(rot, r_j)
+
+    jac_p = torch.zeros((t_len, 3, dof), device=dev, dtype=dtype)
+    jac_w = torch.zeros((t_len, 3, dof), device=dev, dtype=dtype)
+    for d_i in range(dof):
+        if joint_prismatic[d_i]:
+            jac_p[:, :, d_i] = joint_axis_list[d_i]
+        else:
+            jac_p[:, :, d_i] = torch.cross(joint_axis_list[d_i], pos - joint_pos_list[d_i], dim=1)
+            jac_w[:, :, d_i] = joint_axis_list[d_i]
+    return pos, rot, jac_p, jac_w
+
+
 def batched_fk_positions(
     chain: Sequence[Any],
     q_batch: np.ndarray,
@@ -255,6 +336,10 @@ def solve_arm_trajectory_ik_batched(
     damping: float = 0.035,
     device: str = "auto",
     backend: str = "auto",
+    target_quats_xyzw: np.ndarray | None = None,
+    orientation_weight: float = 0.0,
+    table_z_m: float | None = None,
+    temporal_smooth_weight: float = 0.06,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Solve full-trajectory IK in parallel on GPU/CPU.
 
@@ -290,21 +375,64 @@ def solve_arm_trajectory_ik_batched(
 
     tgt_t = torch.as_tensor(targets_used, device=dev, dtype=torch.float32)
     eye3 = torch.eye(3, device=dev, dtype=torch.float32).unsqueeze(0)
+    eye6 = torch.eye(6, device=dev, dtype=torch.float32).unsqueeze(0)
+    use_6dof = (
+        target_quats_xyzw is not None
+        and float(orientation_weight) > 1e-5
+        and dof >= 6
+        and np.asarray(target_quats_xyzw).shape == (t_len, 4)
+    )
+    rot_tgt_t = (
+        _quat_xyzw_to_rot_torch(torch.as_tensor(np.asarray(target_quats_xyzw, dtype=np.float32), device=dev))
+        if use_6dof
+        else None
+    )
+    ori_w = float(orientation_weight)
 
     with torch.inference_mode():
         lam = float(damping)
         for it in range(max_iters):
-            pos, jac = _fk_and_jacobian_torch(
-                j_types, origins_t, rot_origins_t, axes_t, actuated_idx, q
-            )
-            err = tgt_t - pos
-            max_err = float(torch.linalg.norm(err, dim=1).max().item())
-            if max_err < 1e-4:
-                break
+            if use_6dof and rot_tgt_t is not None:
+                pos, rot_cur, jac_p, jac_w = _fk_and_6dof_jacobian_torch(
+                    j_types, origins_t, rot_origins_t, axes_t, actuated_idx, q
+                )
+                err_p = tgt_t - pos
+                if table_z_m is not None:
+                    z_pen = torch.clamp(float(table_z_m) + 0.015 - pos[:, 2], min=0.0)
+                    err_p = err_p.clone()
+                    err_p[:, 2] = err_p[:, 2] + 1.5 * z_pen
+                err_w = 0.5 * (
+                    torch.cross(rot_cur[:, :, 0], rot_tgt_t[:, :, 0], dim=1)
+                    + torch.cross(rot_cur[:, :, 1], rot_tgt_t[:, :, 1], dim=1)
+                    + torch.cross(rot_cur[:, :, 2], rot_tgt_t[:, :, 2], dim=1)
+                )
+                err_6 = torch.cat([err_p, ori_w * err_w], dim=1)
+                jac_6 = torch.cat([jac_p, ori_w * jac_w], dim=1)
+                if float(torch.linalg.norm(err_p, dim=1).max().item()) < 1e-4 and float(torch.linalg.norm(err_w, dim=1).max().item()) < 1e-3:
+                    break
+                jjt6 = torch.bmm(jac_6, jac_6.transpose(1, 2)) + (lam * lam) * eye6
+                dq = torch.bmm(jac_6.transpose(1, 2), torch.linalg.solve(jjt6, err_6.unsqueeze(-1))).squeeze(-1)
+            else:
+                pos, jac = _fk_and_jacobian_torch(
+                    j_types, origins_t, rot_origins_t, axes_t, actuated_idx, q
+                )
+                err = tgt_t - pos
+                if table_z_m is not None:
+                    z_pen = torch.clamp(float(table_z_m) + 0.015 - pos[:, 2], min=0.0)
+                    err = err.clone()
+                    err[:, 2] = err[:, 2] + 1.5 * z_pen
+                max_err = float(torch.linalg.norm(err, dim=1).max().item())
+                if max_err < 1e-4:
+                    break
+                jjt = torch.bmm(jac, jac.transpose(1, 2)) + (lam * lam) * eye3
+                sol = torch.linalg.solve(jjt, err.unsqueeze(-1))
+                dq = torch.bmm(jac.transpose(1, 2), sol).squeeze(-1)
 
-            jjt = torch.bmm(jac, jac.transpose(1, 2)) + (lam * lam) * eye3
-            sol = torch.linalg.solve(jjt, err.unsqueeze(-1))
-            dq = torch.bmm(jac.transpose(1, 2), sol).squeeze(-1)
+            # In-loop temporal Laplacian coupling keeps consecutive frames smooth & reduces post-hoc cond_dev
+            if t_len >= 3 and float(temporal_smooth_weight) > 0.0 and it >= 4:
+                q_lap = torch.zeros_like(q)
+                q_lap[1:-1] = 0.5 * (q[:-2] + q[2:]) - q[1:-1]
+                dq = dq + float(temporal_smooth_weight) * q_lap
 
             null_weight = 0.02 if it < max_iters - 10 else 0.005
             dq = dq + null_weight * (q_mid.unsqueeze(0) - q)
@@ -338,6 +466,15 @@ def solve_arm_trajectory_ik_batched(
             q_final = q_final + torch.clamp(dq, -0.06, 0.06)
             if enforce_limits:
                 q_final = torch.clamp(q_final, lo_t, hi_t)
+
+        q_ref = q_final.detach().cpu().numpy()
+        max_step_final = max(1e-4, float(max_vel_radps) * max(1e-4, float(dt_s)))
+        for t_i in range(1, q_ref.shape[0]):
+            dq_step = np.clip(q_ref[t_i] - q_ref[t_i - 1], -max_step_final, max_step_final)
+            q_ref[t_i] = q_ref[t_i - 1] + dq_step
+        if enforce_limits and lowers.size == q_ref.shape[1]:
+            q_ref = np.clip(q_ref, lowers[None, :], uppers[None, :]).astype(np.float32)
+        q_final = torch.as_tensor(q_ref, device=dev, dtype=torch.float32)
 
         ee_final, _ = _fk_and_jacobian_torch(
             j_types, origins_t, rot_origins_t, axes_t, actuated_idx, q_final

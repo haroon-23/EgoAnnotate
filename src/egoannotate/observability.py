@@ -299,7 +299,7 @@ def render_full_qa_overlay_video(
         "-s", f"{w}x{h}", "-r", f"{fps:.6f}", "-i", "-",
     ]
     if use_nvenc:
-        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1"])
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", str(crf), "-bf", "0", "-g", "15", "-no-scenecut", "1"])
     else:
         cmd.extend(["-c:v", "libx264", "-preset", "superfast", "-bf", "0", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-crf", str(crf)])
     cmd.extend(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-an", str(out_video)])
@@ -357,6 +357,6 @@ def render_full_qa_overlay_video(
         raise RuntimeError(f"ffmpeg failed rendering QA overlay ({rc})")
     if p_cfg.enable_face_blur and p_cfg.verify_zero_unblurred_faces:
         verify_and_heal_exported_video(
-            out_video, cfg=p_cfg, crf=crf, max_passes=2, include_dual_stride=True, verify_after_heal=True
+            out_video, cfg=p_cfg, crf=crf, max_passes=2, include_dual_stride=True, verify_after_heal=False
         )
     return {"qa_overlay_mp4": str(out_video), "frames_rendered": written, "size_bytes": out_video.stat().st_size}

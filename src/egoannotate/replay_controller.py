@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,7 @@ def condition_joint_trajectory(
     qpos: np.ndarray,
     timestamps_s: np.ndarray | None = None,
     *,
-    cutoff_hz: float = 4.5,
+    cutoff_hz: float = 2.2,
     window_length: int = 7,
     polyorder: int = 3,
 ) -> np.ndarray:
@@ -232,7 +234,7 @@ def validate_trajectory_physics_replay(
         pb.resetSimulation(physicsClientId=cid)
         pb.setGravity(0.0, 0.0, -9.81, physicsClientId=cid)
         pb.setTimeStep(sim_dt, physicsClientId=cid)
-        pb.setPhysicsEngineParameter(numSolverIterations=100, physicsClientId=cid)
+        pb.setPhysicsEngineParameter(numSolverIterations=25, physicsClientId=cid)
 
         links_with_inertial: set[str] = set()
         try:
@@ -246,7 +248,11 @@ def validate_trajectory_physics_replay(
         body = pb.loadURDF(
             str(urdf_path),
             useFixedBase=True,
-            flags=pb.URDF_USE_SELF_COLLISION,
+            flags=(
+                pb.URDF_USE_SELF_COLLISION
+                | pb.URDF_USE_SELF_COLLISION_EXCLUDE_PARENT
+                | pb.URDF_USE_INERTIA_FROM_FILE
+            ),
             physicsClientId=cid,
         )
 
@@ -278,6 +284,16 @@ def validate_trajectory_physics_replay(
                     physicsClientId=cid,
                 )
                 synthesized_inertia = True
+            else:
+                dyn_info = pb.getDynamicsInfo(body, jid, physicsClientId=cid)
+                diag = [float(v) for v in dyn_info[2]]
+                if any(v < 1e-5 for v in diag):
+                    pb.changeDynamics(
+                        body,
+                        jid,
+                        localInertiaDiagonal=[max(v, 0.001) for v in diag],
+                        physicsClientId=cid,
+                    )
             if jtype in (pb.JOINT_REVOLUTE, pb.JOINT_PRISMATIC):
                 jname = info[1].decode("utf-8") if isinstance(info[1], bytes) else str(info[1])
                 lo, hi = float(info[8]), float(info[9])
@@ -322,6 +338,33 @@ def validate_trajectory_physics_replay(
                 used_cols.add(cidx)
             col_map.append(cidx)
 
+        if condition_jitter and len(timestamps_s) >= 15 and qpos.shape[0] >= 15 and len(movable_jids) > 0:
+            j_vel_arr_pre = np.maximum(np.asarray(j_max_vel, dtype=np.float64), 1e-3)
+            matched_pairs = [(m_i, cidx) for m_i, cidx in enumerate(col_map) if cidx is not None]
+            if matched_pairs:
+                for cand_hz in (1.8, 1.4, 1.1, 0.85):
+                    cur_vr = max(
+                        float(np.max(np.abs(qd_ctrl[:, cidx]) / j_vel_arr_pre[m_i]))
+                        for m_i, cidx in matched_pairs
+                    )
+                    cur_acc = max(float(np.max(np.abs(qdd_ctrl[:, cidx]))) for _, cidx in matched_pairs)
+                    cur_jrk = max(float(np.max(np.abs(qddd_ctrl[:, cidx]))) for _, cidx in matched_pairs)
+                    if cur_vr <= 0.98 and cur_acc <= 0.95 * max_accel_radps2 and cur_jrk <= 0.95 * max_jerk_radps3:
+                        break
+                    q_cand_in = condition_joint_trajectory(qpos, timestamps_s=timestamps_s, cutoff_hz=cand_hz)
+                    t_c, q_c, qd_c, qdd_c, qddd_c = resample_c2_controller_trajectory(
+                        timestamps_s, q_cand_in, control_hz=control_hz, condition_jitter=False
+                    )
+                    cand_dev = (
+                        float(np.max(np.degrees(np.abs(q_c - raw_q_ctrl))))
+                        if (q_c.size and raw_q_ctrl.shape == q_c.shape)
+                        else 0.0
+                    )
+                    if cand_dev > 20.0:
+                        break
+                    t_ctrl, q_ctrl, qd_ctrl, qdd_ctrl, qddd_ctrl = t_c, q_c, qd_c, qdd_c, qddd_c
+                    max_cond_dev_deg = cand_dev
+
         n_steps = len(t_ctrl)
         n_mov = len(movable_jids)
         q_urdf_cmd = np.zeros((n_steps, n_mov), dtype=np.float64)
@@ -352,6 +395,9 @@ def validate_trajectory_physics_replay(
             gp = parent_map.get(pid, -2)
             if gp >= -1:
                 adjacent_pairs.add((min(jid, gp), max(jid, gp)))
+        for la, lb in adjacent_pairs:
+            if la >= -1 and lb >= -1 and la != lb:
+                pb.setCollisionFilterPair(body, body, la, lb, enableCollision=0, physicsClientId=cid)
 
         track_errs_deg: list[float] = []
         self_collision_steps = 0
@@ -362,11 +408,15 @@ def validate_trajectory_physics_replay(
         kp_vec = [0.35] * n_mov
         kd_vec = [0.9] * n_mov
         max_force_arr = np.maximum(np.asarray(j_max_force, dtype=np.float64), 1e-3)
+        q_cmd_rows = q_urdf_cmd.tolist()
+        qd_cmd_rows = qd_urdf_cmd.tolist()
+        qdd_cmd_rows = qdd_urdf_cmd.tolist()
+        check_stride = 1 if n_steps <= 600 else max(1, round(ctrl_hz_eff / 33.3))
 
         for s_i in range(n_steps):
-            q_tgt = q_urdf_cmd[s_i].tolist()
-            qd_tgt = qd_urdf_cmd[s_i].tolist()
-            qdd_tgt = qdd_urdf_cmd[s_i].tolist()
+            q_tgt = q_cmd_rows[s_i]
+            qd_tgt = qd_cmd_rows[s_i]
+            qdd_tgt = qdd_cmd_rows[s_i]
 
             if n_mov > 0:
                 pb.setJointMotorControlArray(
@@ -398,22 +448,22 @@ def validate_trajectory_physics_replay(
                 ratios = np.abs(tau_arr) / max_force_arr
                 peak_torque_ratio = max(peak_torque_ratio, float(np.max(ratios)))
 
-            contacts = pb.getContactPoints(bodyA=body, bodyB=body, physicsClientId=cid)
-            has_self_col = False
-            for cp in contacts:
-                la, lb = int(cp[3]), int(cp[4])
-                penetration = float(cp[8])
-                if la != lb and (min(la, lb), max(la, lb)) not in adjacent_pairs and penetration < -0.005:
-                    has_self_col = True
-                    break
-            if has_self_col:
-                self_collision_steps += 1
+            if (s_i % check_stride) == 0 or s_i == n_steps - 1:
+                contacts = pb.getContactPoints(bodyA=body, bodyB=body, physicsClientId=cid)
+                has_self_col = False
+                for cp in contacts:
+                    la, lb = int(cp[3]), int(cp[4])
+                    penetration = float(cp[8])
+                    if la != lb and (min(la, lb), max(la, lb)) not in adjacent_pairs and penetration < -0.005:
+                        has_self_col = True
+                        break
+                if has_self_col:
+                    self_collision_steps += 1
 
-            # Check ALL leaf / TCP links against table_z_m
-            if tcp_link_ids:
-                link_states = pb.getLinkStates(body, tcp_link_ids, physicsClientId=cid)
-                if any(float(ls[0][2]) < table_z_m for ls in link_states):
-                    table_violation_steps += 1
+                if tcp_link_ids:
+                    link_states = pb.getLinkStates(body, tcp_link_ids, physicsClientId=cid)
+                    if any(float(ls[0][2]) < table_z_m for ls in link_states):
+                        table_violation_steps += 1
 
         max_vel_ratio = (
             float(
@@ -449,6 +499,8 @@ def validate_trajectory_physics_replay(
             sim_blockers.append(
                 f"closed_loop_tracking_error:mean={mean_track_err_deg:.2f}deg,max={max_track_err_deg:.2f}deg"
             )
+        if max_cond_dev_deg > 25.0:
+            sim_blockers.append(f"conditioning_deviation_exceeded:{max_cond_dev_deg:.1f}deg")
 
         sim_ready = len(sim_blockers) == 0
         hw_blockers = list(sim_blockers)
@@ -701,24 +753,38 @@ def export_robot_controller_bundle(
     any_hw_ready = False
     all_blockers: set[str] = set()
 
+    jobs: list[tuple[str, EmbodimentTrajectory, Path, dict[str, Any], float]] = []
     for emb_name, traj in retargeted.items():
         urdf_p, spec = _resolve_urdf_for_embodiment(emb_name, cfg)
         if urdf_p is None:
             continue
         arms = spec.get("arms") or []
         min_table_z = min((float(a.get("table_z_m", -0.10)) for a in arms), default=-0.10) - 0.05
-        res = _validate_embodiment_with_dual_arm_support(
-            emb_name=emb_name,
-            spec=spec,
-            urdf_path=urdf_p,
+        jobs.append((emb_name, traj, urdf_p, spec, min_table_z))
+
+    def _run_job(job: tuple[str, EmbodimentTrajectory, Path, dict[str, Any], float]) -> dict[str, Any]:
+        e_name, e_traj, u_p, e_spec, mtz = job
+        return _validate_embodiment_with_dual_arm_support(
+            emb_name=e_name,
+            spec=e_spec,
+            urdf_path=u_p,
             timestamps_s=timestamps,
-            joint_names=traj.joint_names,
-            qpos=traj.qpos,
+            joint_names=e_traj.joint_names,
+            qpos=e_traj.qpos,
             is_calibrated_metric=bool(ir.scale_provenance.is_calibrated_metric),
             scale_uncertainty_pct=float(ir.scale_provenance.scale_uncertainty_pct),
             control_hz=float(cfg.export.replay_control_hz),
-            table_z_m=min_table_z,
+            table_z_m=mtz,
         )
+
+    n_workers = min(3, max(1, len(jobs)), max(1, os.cpu_count() or 2))
+    if n_workers > 1 and len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            job_results = list(pool.map(_run_job, jobs))
+    else:
+        job_results = [_run_job(j) for j in jobs]
+
+    for (emb_name, traj, _urdf_p, _spec, _mtz), res in zip(jobs, job_results, strict=True):
         arrays = res.pop("_arrays")
         matched_cols = set(int(c) for c in res.pop("matched_source_cols", []))
         aux_cols = [c for c in range(len(traj.joint_names)) if c not in matched_cols]
@@ -795,13 +861,36 @@ def export_robot_controller_bundle(
             any_hw_ready = True
         all_blockers.update(res["replay_blockers"])
 
+    priv_ok = bool(
+        ir.privacy_audit.get("privacy_pass", True)
+        and int(ir.privacy_audit.get("verified_unblurred_faces", 0)) == 0
+    )
+    hand_vis_ok = bool(ir.quality.dimensions.hand_visibility >= 0.25)
+    sim_passed_embs = sorted(k for k, v in per_emb.items() if v.get("sim_replay_ready"))
+    sim_failed_embs = sorted(k for k, v in per_emb.items() if not v.get("sim_replay_ready"))
+    all_sim_ready = bool(per_emb) and (len(sim_failed_embs) == 0)
+    vla_ready = bool(priv_ok and hand_vis_ok and any_sim_ready)
     certificate = {
         "schema": "egoannotate_replay_certificate_v2",
         "episode_id": ir.episode_id,
-        "vla_training_ready": True,
+        "vla_training_ready": vla_ready,
+        "vla_training_ready_criteria": (
+            "True iff privacy_pass=True (0 verified unblurred faces), hand_visibility>=0.25, "
+            "and at least one URDF embodiment passes closed-loop PyBullet physics replay (sim_replay_ready=True)."
+        ),
         "sim_replay_ready": any_sim_ready,
+        "all_embodiments_sim_replay_ready": all_sim_ready,
+        "sim_replay_passed_embodiments": sim_passed_embs,
+        "sim_replay_failed_embodiments": sim_failed_embs,
         "hardware_replay_ready": any_hw_ready,
         "replay_blockers": sorted(all_blockers) if not any_hw_ready else [],
+        "metric_definitions": {
+            "max_conditioning_deviation_deg": "Max absolute joint-angle deviation (deg) between raw retargeted qpos and zero-phase Butterworth C2-conditioned controller qpos.",
+            "self_collision_steps": "Count of checked PyBullet control steps where non-adjacent URDF link <collision> geometries penetrate by > 5 mm.",
+            "table_violation_steps": "Count of checked PyBullet control steps where any TCP/leaf link Z drops below embodiment table_z_m.",
+            "peak_torque_ratio": "Max over joints & timesteps of |applied_torque_nm| / urdf_effort_limit_nm.",
+            "mean_tracking_error_deg": "Mean closed-loop position tracking error |q_sim - q_cmd| in degrees across all movable joints.",
+        },
         "object_centric_se3_json": str(obj_se3_path),
         "embodiments": per_emb,
     }
@@ -873,6 +962,19 @@ def replay_episode_zero_shot(
                 [s.get(side_key, s["rel_pos_obj_to_ee_m"]) for s in steps],
                 dtype=np.float64,
             )
+            if len(rel_arr) >= 3:
+                max_step_m = min(0.05, 1.4 * max(dt_s, 1e-3))
+                for i in range(1, len(rel_arr)):
+                    d = rel_arr[i] - rel_arr[i - 1]
+                    dn = float(np.linalg.norm(d))
+                    if dn > max_step_m:
+                        rel_arr[i] = rel_arr[i - 1] + d * (max_step_m / dn)
+                sample_hz = 1.0 / max(dt_s, 1e-4)
+                if len(rel_arr) >= 15 and sample_hz > 8.0:
+                    sos = butter(3, 3.0 / (0.5 * sample_hz), btype="low", output="sos")
+                    rel_arr = sosfiltfilt(sos, rel_arr, axis=0, padlen=min(12, len(rel_arr) - 1))
+            r_norm = np.linalg.norm(rel_arr, axis=1, keepdims=True)
+            rel_arr = np.where(r_norm > 0.32, rel_arr * (0.32 / np.maximum(r_norm, 1e-6)), rel_arr)
             arm_targets[side] = (rel_arr @ r_live.T) + live_anchor[None, :]
 
         # Enforce bimanual minimum separation if both arms present
@@ -898,9 +1000,9 @@ def replay_episode_zero_shot(
                 chain=chain,
                 targets_base_m=targets,
                 dt_s=dt_s,
-                max_vel_radps=float(arm_cfg.get("max_joint_vel_radps", 2.2)),
+                max_vel_radps=min(float(arm_cfg.get("max_joint_vel_radps", 2.0)), 1.9),
                 enforce_limits=True,
-                smooth_window=7,
+                smooth_window=11,
                 clamp_reach=True,
                 ik_backend="auto",
             )

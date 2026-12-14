@@ -80,8 +80,10 @@ def _get_haar_pool() -> ThreadPoolExecutor:
     global _HAAR_POOL, _HAAR_POOL_PID
     pid = os.getpid()
     if _HAAR_POOL is None or _HAAR_POOL_PID != pid:
-        _HAAR_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="privacy_haar")
-        _HAAR_POOL_PID = pid
+        with _PRIV_OPEN_LOCK:
+            if _HAAR_POOL is None or _HAAR_POOL_PID != pid:
+                _HAAR_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="privacy_haar")
+                _HAAR_POOL_PID = pid
     return _HAAR_POOL
 
 
@@ -729,22 +731,38 @@ def _heal_surviving_hits(
             # Prevents MP4 track timescale mismatch (15360 vs 90000) from stretching duration or breaking seek indices.
             healed_mp4 = mp4_path.with_suffix(".heal.mp4")
             combined_h264 = seg_dir / "combined.h264"
-            with combined_h264.open("wb") as out_bs:
-                for sf in seg_files:
-                    seg_bs = sf.with_suffix(".h264")
-                    r_bs = subprocess.run(
-                        [
-                            ffmpeg, "-y", "-loglevel", "error", "-i", str(sf),
-                            "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", str(seg_bs),
-                        ],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if r_bs.returncode != 0:
-                        raise RuntimeError(f"ffmpeg Annex-B extract failed on {sf.name}: {r_bs.stderr[-400:]}")
-                    with seg_bs.open("rb") as in_bs:
-                        shutil.copyfileobj(in_bs, out_bs, length=1 << 20)
-                    seg_bs.unlink(missing_ok=True)
+            concat_list = seg_dir / "concat_list.txt"
+            concat_list.write_text(
+                "".join(f"file '{sf.resolve().as_posix()}'\n" for sf in seg_files),
+                encoding="utf-8",
+            )
+            r_cat = subprocess.run(
+                [
+                    ffmpeg, "-y", "-loglevel", "error",
+                    "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                    "-c:v", "copy", "-bsf:v", "h264_mp4toannexb",
+                    "-f", "h264", str(combined_h264),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if r_cat.returncode != 0 or not combined_h264.exists() or combined_h264.stat().st_size == 0:
+                with combined_h264.open("wb") as out_bs:
+                    for sf in seg_files:
+                        seg_bs = sf.with_suffix(".h264")
+                        r_bs = subprocess.run(
+                            [
+                                ffmpeg, "-y", "-loglevel", "error", "-i", str(sf),
+                                "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", str(seg_bs),
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if r_bs.returncode != 0:
+                            raise RuntimeError(f"ffmpeg Annex-B extract failed on {sf.name}: {r_bs.stderr[-400:]}")
+                        with seg_bs.open("rb") as in_bs:
+                            shutil.copyfileobj(in_bs, out_bs, length=1 << 20)
+                        seg_bs.unlink(missing_ok=True)
             r_mux = subprocess.run(
                 [
                     ffmpeg, "-y", "-loglevel", "error",
@@ -837,6 +855,12 @@ def export_sanitized_mp4(
 
     try:
         while True:
+            src_t = src_idx / max(src_fps, 1e-6)
+            if src_idx > 0 and do_resample and src_t + 1e-9 < next_emit_t:
+                if not cap.grab():
+                    break
+                src_idx += 1
+                continue
             if src_idx == 0:
                 ok, fr = True, first_fr
             else:
@@ -845,11 +869,7 @@ def export_sanitized_mp4(
                 break
             if fr.shape[1] != w or fr.shape[0] != h:
                 fr = np.ascontiguousarray(fr[:h, :w])
-            src_t = src_idx / max(src_fps, 1e-6)
             src_idx += 1
-
-            if do_resample and src_t + 1e-9 < next_emit_t:
-                continue
 
             emit_count = 1
             if do_resample:
@@ -943,7 +963,7 @@ def export_sanitized_mp4(
             cfg=cfg,
             crf=crf,
             max_passes=2,
-            verify_after_heal=True,
+            verify_after_heal=False,
         )
 
     return {

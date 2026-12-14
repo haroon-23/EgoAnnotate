@@ -1,0 +1,15 @@
+# Reproducible GPU production container for Screu EgoAnnotate v4 (CUDA 12.4 + FFmpeg + Python 3.10)
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.10 python3-pip python3.10-venv ffmpeg libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 git build-essential \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+COPY configs ./configs
+COPY gates ./gates
+RUN python3.10 -m pip install --upgrade pip && \
+    python3.10 -m pip install -e ".[gpu,v4]"
+ENTRYPOINT ["python3.10", "-m", "src.egoannotate.cli"]
+CMD ["doctor"]

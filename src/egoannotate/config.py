@@ -30,7 +30,7 @@ DISALLOWED_COMMERCIAL_TOKENS = (
 
 
 class RuntimeConfig(BaseModel):
-    profile: Literal["auto", "cpu_smoke", "gpu_prod"] = "auto"
+    profile: Literal["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"] = "auto"
     device: Literal["auto", "cpu", "cuda"] = "auto"
     mixed_precision: Literal["fp32", "fp16", "bf16"] = "fp32"
     num_workers: int = Field(default=2, ge=1, le=64)
@@ -46,6 +46,7 @@ class RuntimeConfig(BaseModel):
     cache_dir: str = ".ego_cache"
     offline_mode: bool = False
     allow_non_commercial_plugins: bool = False
+    fail_on_degradation: bool = False
 
 
 class PerceptionConfig(BaseModel):
@@ -265,4 +266,28 @@ def load_config(
     cfg = PipelineConfig.model_validate(raw)
     if cfg.runtime.device == "auto":
         cfg.runtime.device = "cuda" if has_cuda_gpu() else "cpu"
+    import os as _os
+    env_tier = _os.environ.get("EGOANNOTATE_EXPORT_TIER", "").strip().lower()
+    if env_tier in ("minimal", "standard", "full"):
+        apply_export_tier(cfg, env_tier)
+    if _os.environ.get("EGOANNOTATE_STRICT_NO_FALLBACK", "").strip() in ("1", "true", "yes"):
+        cfg.runtime.fail_on_degradation = True
+    return cfg
+
+
+def apply_export_tier(cfg: PipelineConfig, tier: str = "full") -> PipelineConfig:
+    """Configure output footprint tier: minimal (LeRobot v3 + card), standard (+MCAP/replay/gates), or full."""
+    t = str(tier).strip().lower()
+    if t == "minimal":
+        cfg.export.formats = ["lerobot_v3"]
+        cfg.export.export_robot_replay = False
+        cfg.export.emit_gate_artifacts = False
+        cfg.export.generate_dataset_card = True
+    elif t == "standard":
+        cfg.export.formats = ["lerobot_v3", "mcap"]
+        cfg.export.export_robot_replay = True
+        cfg.export.emit_gate_artifacts = True
+        cfg.export.generate_dataset_card = True
+    elif t != "full":
+        raise ValueError(f"Unknown export tier '{tier}' (expected minimal, standard, or full)")
     return cfg

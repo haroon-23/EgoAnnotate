@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<robot name="allegro_hand_right_16dof">
+  <link name="palm_link">
+    <inertial><origin xyz="0 0 0.045" rpy="0 0 0"/><mass value="0.415"/><inertia ixx="0.0012" ixy="0" ixz="0" iyy="0.0012" iyz="0" izz="0.0010"/></inertial>
+    <collision><origin xyz="0 0 0.045" rpy="0 0 0"/><geometry><box size="0.028 0.080 0.085"/></geometry></collision>
+  </link>
+  <link name="index_l0"><inertial><origin xyz="0 0 0.01" rpy="0 0 0"/><mass value="0.017"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="index_l1"><inertial><origin xyz="0 0 0.027" rpy="0 0 0"/><mass value="0.036"/><inertia ixx="0.0006" ixy="0" ixz="0" iyy="0.0006" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="index_l2"><inertial><origin xyz="0 0 0.019" rpy="0 0 0"/><mass value="0.028"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="index_tip"><inertial><origin xyz="0 0 0.014" rpy="0 0 0"/><mass value="0.020"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial><collision><origin xyz="0 0 0.022" rpy="0 0 0"/><geometry><sphere radius="0.008"/></geometry></collision></link>
+  <joint name="right_finger_j0" type="revolute"><parent link="palm_link"/><child link="index_l0"/><origin xyz="0.0 0.036 0.095" rpy="0.0 0.0 0.0"/><axis xyz="1 0 0"/><limit lower="-0.47" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j1" type="revolute"><parent link="index_l0"/><child link="index_l1"/><origin xyz="0 0 0.016" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j2" type="revolute"><parent link="index_l1"/><child link="index_l2"/><origin xyz="0 0 0.054" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j3" type="revolute"><parent link="index_l2"/><child link="index_tip"/><origin xyz="0 0 0.038" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <link name="middle_l0"><inertial><origin xyz="0 0 0.01" rpy="0 0 0"/><mass value="0.017"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="middle_l1"><inertial><origin xyz="0 0 0.027" rpy="0 0 0"/><mass value="0.036"/><inertia ixx="0.0006" ixy="0" ixz="0" iyy="0.0006" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="middle_l2"><inertial><origin xyz="0 0 0.019" rpy="0 0 0"/><mass value="0.028"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="middle_tip"><inertial><origin xyz="0 0 0.014" rpy="0 0 0"/><mass value="0.020"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial><collision><origin xyz="0 0 0.022" rpy="0 0 0"/><geometry><sphere radius="0.008"/></geometry></collision></link>
+  <joint name="right_finger_j4" type="revolute"><parent link="palm_link"/><child link="middle_l0"/><origin xyz="0.0 0.012 0.098" rpy="0.0 0.0 0.0"/><axis xyz="1 0 0"/><limit lower="-0.47" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j5" type="revolute"><parent link="middle_l0"/><child link="middle_l1"/><origin xyz="0 0 0.016" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j6" type="revolute"><parent link="middle_l1"/><child link="middle_l2"/><origin xyz="0 0 0.054" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j7" type="revolute"><parent link="middle_l2"/><child link="middle_tip"/><origin xyz="0 0 0.038" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <link name="ring_l0"><inertial><origin xyz="0 0 0.01" rpy="0 0 0"/><mass value="0.017"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="ring_l1"><inertial><origin xyz="0 0 0.027" rpy="0 0 0"/><mass value="0.036"/><inertia ixx="0.0006" ixy="0" ixz="0" iyy="0.0006" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="ring_l2"><inertial><origin xyz="0 0 0.019" rpy="0 0 0"/><mass value="0.028"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="ring_tip"><inertial><origin xyz="0 0 0.014" rpy="0 0 0"/><mass value="0.020"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial><collision><origin xyz="0 0 0.022" rpy="0 0 0"/><geometry><sphere radius="0.008"/></geometry></collision></link>
+  <joint name="right_finger_j8" type="revolute"><parent link="palm_link"/><child link="ring_l0"/><origin xyz="0.0 -0.012 0.095" rpy="0.0 0.0 0.0"/><axis xyz="1 0 0"/><limit lower="-0.47" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j9" type="revolute"><parent link="ring_l0"/><child link="ring_l1"/><origin xyz="0 0 0.016" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j10" type="revolute"><parent link="ring_l1"/><child link="ring_l2"/><origin xyz="0 0 0.054" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j11" type="revolute"><parent link="ring_l2"/><child link="ring_tip"/><origin xyz="0 0 0.038" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <link name="thumb_l0"><inertial><origin xyz="0 0 0.01" rpy="0 0 0"/><mass value="0.017"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="thumb_l1"><inertial><origin xyz="0 0 0.027" rpy="0 0 0"/><mass value="0.036"/><inertia ixx="0.0006" ixy="0" ixz="0" iyy="0.0006" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="thumb_l2"><inertial><origin xyz="0 0 0.019" rpy="0 0 0"/><mass value="0.028"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial></link>
+  <link name="thumb_tip"><inertial><origin xyz="0 0 0.014" rpy="0 0 0"/><mass value="0.020"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial><collision><origin xyz="0 0 0.022" rpy="0 0 0"/><geometry><sphere radius="0.008"/></geometry></collision></link>
+  <joint name="right_finger_j12" type="revolute"><parent link="palm_link"/><child link="thumb_l0"/><origin xyz="0.018 0.048 0.03" rpy="0.0 0.45 0.4"/><axis xyz="1 0 0"/><limit lower="-0.47" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j13" type="revolute"><parent link="thumb_l0"/><child link="thumb_l1"/><origin xyz="0 0 0.016" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j14" type="revolute"><parent link="thumb_l1"/><child link="thumb_l2"/><origin xyz="0 0 0.054" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+  <joint name="right_finger_j15" type="revolute"><parent link="thumb_l2"/><child link="thumb_tip"/><origin xyz="0 0 0.038" rpy="0 0 0"/><axis xyz="0 1 0"/><limit lower="-0.30" upper="1.75" effort="0.7" velocity="6.0"/></joint>
+</robot>

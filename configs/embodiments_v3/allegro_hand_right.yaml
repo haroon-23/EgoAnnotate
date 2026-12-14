@@ -1,6 +1,6 @@
 name: allegro_hand_right
 embodiment_class: dexterous_hand
-urdf_path: urdfs/allegro_hand_right.urdf
+urdf_path: configs/embodiments_v3/urdfs/allegro_hand_right_16dof.urdf
 arms: []
 dexterous_hand:
   sides: [right]

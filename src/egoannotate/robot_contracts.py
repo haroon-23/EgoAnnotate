@@ -181,7 +181,7 @@ def populate_canonical_delta_actions(frames: list[FrameAnnotation]) -> dict[str,
 
 
 def annotate_contact_and_tactile_events(frames: list[FrameAnnotation]) -> dict[str, int]:
-    """Derive frame-accurate grasp_onset, sustained_contact, tool_workpiece_contact, and release tags."""
+    """Derive debounced, hysteresis-gated grasp_onset, sustained_contact, tool_workpiece_contact, and release tags."""
     counts = {
         "grasp_onset": 0,
         "sustained_contact": 0,
@@ -189,6 +189,10 @@ def annotate_contact_and_tactile_events(frames: list[FrameAnnotation]) -> dict[s
         "release": 0,
     }
     prev_contact = {"left": False, "right": False}
+    pending_streak = {"left": 0, "right": 0}
+    onset_thresh = 0.56
+    release_thresh = 0.36
+    min_hold = min(6, max(1, len(frames) // 15))
 
     for fr in frames:
         tags: list[str] = []
@@ -200,10 +204,26 @@ def annotate_contact_and_tactile_events(frames: list[FrameAnnotation]) -> dict[s
             hand = fr.left_hand if side == "left" else fr.right_hand
             vel_mag = float(np.linalg.norm(np.asarray(hand.wrist_vel_world_mps, dtype=np.float32)))
             slow_contact = vel_mag < 0.28
-            in_contact = bool(
-                hand.detected
-                and (float(tac.contact_prob) >= 0.52 or (max_iou >= 0.08 and slow_contact))
-            )
+            c_prob = float(tac.contact_prob)
+
+            if not prev_contact[side]:
+                raw_next = bool(
+                    hand.detected and (c_prob >= onset_thresh or (max_iou >= 0.10 and slow_contact))
+                )
+            else:
+                raw_next = bool(
+                    hand.detected and (c_prob >= release_thresh or (max_iou >= 0.08 and slow_contact))
+                )
+
+            if raw_next != prev_contact[side]:
+                pending_streak[side] += 1
+                in_contact = raw_next if pending_streak[side] >= min_hold else prev_contact[side]
+                if in_contact == raw_next:
+                    pending_streak[side] = 0
+            else:
+                pending_streak[side] = 0
+                in_contact = prev_contact[side]
+
             if in_contact and not prev_contact[side]:
                 tags.append(f"{side}:grasp_onset")
                 counts["grasp_onset"] += 1

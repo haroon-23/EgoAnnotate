@@ -84,5 +84,7 @@ def test_batch_ledger_6_states_and_dlq(tmp_path: Path) -> None:
 def test_gpu_prod_yaml_has_industrial_and_garment_prompts() -> None:
     cfg = load_config(profile="gpu_prod")
     prompts = set(cfg.perception.open_vocab_prompts)
-    for expected in ("trowel", "welding torch", "sewing machine", "fabric", "plastic bin"):
+    for expected in ("tool", "container", "workpiece", "box", "object"):
         assert expected in prompts
+    for biased in ("trowel", "welding torch", "sewing machine"):
+        assert biased not in prompts

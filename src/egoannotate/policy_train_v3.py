@@ -146,7 +146,12 @@ def run_policy_training_smoke(
 
     torch.manual_seed(seed)
     ds = LeRobotV3ChunkDataset(selected_shards, chunk_size=chunk_size)
-    loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=True)
+    n_ds = len(ds)
+    split_i = max(1, int(0.8 * n_ds)) if n_ds >= 5 else n_ds
+    train_subset = torch.utils.data.Subset(ds, list(range(split_i)))
+    val_subset = torch.utils.data.Subset(ds, list(range(split_i, n_ds))) if split_i < n_ds else train_subset
+    loader = DataLoader(train_subset, batch_size=min(batch_size, len(train_subset)), shuffle=True)
+    val_loader = DataLoader(val_subset, batch_size=min(batch_size, len(val_subset)), shuffle=False)
 
     obs_dim = ds.obs_norm.shape[1]
     action_dim = ds.act_norm.shape[1]
@@ -154,6 +159,18 @@ def run_policy_training_smoke(
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     criterion = nn.SmoothL1Loss()
 
+    def _eval_val() -> tuple[float, float]:
+        model.eval()
+        vl, sq, cnt = 0.0, 0.0, 0
+        with torch.no_grad():
+            for xo, ya in val_loader:
+                pr = model(xo)
+                vl += float(criterion(pr, ya).item())
+                sq += float(torch.mean((pr - ya) ** 2).item())
+                cnt += 1
+        return vl / max(cnt, 1), float(np.sqrt(sq / max(cnt, 1)))
+
+    val_init_loss, _ = _eval_val()
     epoch_losses: list[float] = []
     model.train()
     for _ in range(epochs):
@@ -170,6 +187,8 @@ def run_policy_training_smoke(
             steps += 1
         epoch_losses.append(round(total_loss / max(steps, 1), 6))
 
+    val_final_loss, val_rmse = _eval_val()
+    val_drop_pct = round(((val_init_loss - val_final_loss) / max(val_init_loss, 1e-8)) * 100.0, 2)
     model.eval()
     with torch.no_grad():
         sample_obs, _ = ds[0]
@@ -177,6 +196,12 @@ def run_policy_training_smoke(
         finite_pred = bool(torch.isfinite(sample_pred).all().item())
 
     return {
+        "val_initial_loss": round(val_init_loss, 6),
+        "val_final_loss": round(val_final_loss, 6),
+        "val_loss_drop_pct": val_drop_pct,
+        "val_chunk_rmse": round(val_rmse, 6),
+        "train_samples": len(train_subset),
+        "val_samples": len(val_subset),
         "parquet": str(parquet_path),
         "samples": len(ds),
         "obs_dim": obs_dim,
@@ -184,7 +209,13 @@ def run_policy_training_smoke(
         "chunk_size": chunk_size,
         "initial_loss": epoch_losses[0],
         "final_loss": epoch_losses[-1],
+        "relative_loss_drop_pct": round(
+            ((epoch_losses[0] - epoch_losses[-1]) / max(epoch_losses[0], 1e-8)) * 100.0, 2
+        ),
         "loss_decreased": bool(epoch_losses[-1] < epoch_losses[0]),
+        "non_trivial_learning": bool(
+            ((epoch_losses[0] - epoch_losses[-1]) / max(epoch_losses[0], 1e-8)) >= 0.05
+        ),
         "finite_predictions": finite_pred,
         "epoch_losses": epoch_losses,
     }

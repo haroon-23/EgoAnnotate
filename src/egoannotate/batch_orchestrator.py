@@ -294,7 +294,7 @@ def _summarize_report(vp: Path, rep: dict[str, Any], wall_s: float) -> dict[str,
         "faces_blurred": rep["privacy_audit"]["frames_blurred"],
         "unblurred_faces": rep["privacy_audit"]["verified_unblurred_faces"],
         "dino_detections": gpu.get("grounding_dino", {}).get("total_detections", 0),
-        "depth_median": gpu.get("depth_anything_v2_small", {}).get("median_depth_mean"),
+        "depth_median": (gpu.get("metric_depth") or gpu.get("depth_anything_v2_small") or {}).get("median_depth_mean"),
         "vlm_captions": gpu.get("local_vlm", {}).get("sample_captions", [])[:4],
         "retargeting": {
             k: {"feas": v["overall_feasibility"], "fk_mm": v["mean_fk_pos_error_mm"]}
@@ -309,8 +309,9 @@ def _gpu_worker_loop(
     profile: str,
     ledger_path: str,
     dlq_path: str,
-    items: list[BatchWorkItem],
+    work_source: Any,
     result_queue: Any,
+    total_jobs: int | None = None,
 ) -> None:
     if device_str.startswith("cuda:"):
         gpu_index = device_str.split(":", 1)[1]
@@ -346,9 +347,26 @@ def _gpu_worker_loop(
     base_tactile = cfg.tactile.external_tactile_path
     reported_ids: set[str] = set()
 
-    print(f"[{device_str}] Worker online with {len(items)} video(s)", flush=True)
+    is_queue = hasattr(work_source, "get")
+    static_items: list[BatchWorkItem] = [] if is_queue else list(work_source)
+    total_lbl = str(total_jobs) if total_jobs is not None else ("?" if is_queue else str(len(static_items)))
+    print(
+        f"[{device_str}] Worker online ({'dynamic work-stealing queue' if is_queue else f'{len(static_items)} video(s)'})",
+        flush=True,
+    )
+
+    def _iter_items():
+        if not is_queue:
+            yield from static_items
+            return
+        while True:
+            nxt = work_source.get()
+            if nxt is None:
+                break
+            yield nxt
+
     try:
-        for idx, item in enumerate(items, start=1):
+        for idx, item in enumerate(_iter_items(), start=1):
             vp = Path(item.video_path)
             ep_out = Path(item.output_dir)
             rep_file = ep_out / "run_report.json"
@@ -362,7 +380,7 @@ def _gpu_worker_loop(
                 rep = json.loads(rep_file.read_text(encoding="utf-8"))
                 summary = _summarize_report(vp, rep, float(existing.get("wall_s") or 0.0))
                 print(
-                    f"[{device_str}] [{idx}/{len(items)}] RESUMED {item.episode_id}",
+                    f"[{device_str}] [{idx}/{total_lbl}] RESUMED {item.episode_id}",
                     flush=True,
                 )
                 result_queue.put((item.episode_id, summary))
@@ -382,7 +400,7 @@ def _gpu_worker_loop(
                     increment_attempts=True,
                 )
                 print(
-                    f"[{device_str}] [{idx}/{len(items)}] START {item.episode_id} "
+                    f"[{device_str}] [{idx}/{total_lbl}] START {item.episode_id} "
                     f"(attempt {attempt_idx}/2, batch_scale={batch_scale})",
                     flush=True,
                 )
@@ -416,7 +434,7 @@ def _gpu_worker_loop(
                     )
                     summary = _summarize_report(vp, rep, wall_s)
                     print(
-                        f"[{device_str}] [{idx}/{len(items)}] DONE  {item.episode_id} | "
+                        f"[{device_str}] [{idx}/{total_lbl}] DONE  {item.episode_id} | "
                         f"score={q_score:.3f} ({verdict}) | hand={summary['hand_backend']} | "
                         f"wall={wall_s:.1f}s",
                         flush=True,
@@ -433,7 +451,7 @@ def _gpu_worker_loop(
                     last_exc = f"{type(exc).__name__}: {exc}"
                     last_trace = traceback.format_exc()
                     print(
-                        f"[{device_str}] [{idx}/{len(items)}] ERROR {item.episode_id} "
+                        f"[{device_str}] [{idx}/{total_lbl}] ERROR {item.episode_id} "
                         f"(attempt {attempt_idx}/2): {last_exc}",
                         flush=True,
                     )
@@ -469,7 +487,7 @@ def _gpu_worker_loop(
                 )
                 reported_ids.add(item.episode_id)
     finally:
-        for item in items:
+        for item in static_items:
             if item.episode_id not in reported_ids:
                 result_queue.put(
                     (
@@ -491,17 +509,66 @@ class MultiGPUBatchOrchestrator:
         out_root: Path,
         profile: str = "gpu_prod",
         max_gpus: int | None = None,
+        stage_major: bool = False,
+        export_tier: str = "full",
+        preflight_media: bool | None = None,
+        max_clip_s: float | None = None,
+        strict_no_fallback: bool = False,
     ) -> None:
         self.out_root = Path(out_root)
         self.out_root.mkdir(parents=True, exist_ok=True)
         self.profile = profile
+        self.stage_major = bool(stage_major)
+        self.export_tier = str(export_tier).strip().lower()
+        self.preflight_media = bool(stage_major) if preflight_media is None else bool(preflight_media)
+        self.max_clip_s = float(max_clip_s) if max_clip_s is not None and float(max_clip_s) > 0.0 else None
+        self.strict_no_fallback = bool(strict_no_fallback)
         self.devices = detect_worker_devices(max_gpus=max_gpus)
         self.ledger = BatchStateLedger(self.out_root / "batch_ledger.sqlite3")
         self.dlq = DeadLetterQueue(self.out_root / "dlq.jsonl")
         self.summary_path = self.out_root / "batch_audit_summary.json"
+        self.telemetry_path = self.out_root / "batch_telemetry.json"
 
     def run_videos(self, video_paths: list[Path]) -> dict[str, Any]:
-        ordered = sorted(video_paths, key=lambda p: p.stat().st_size, reverse=True)
+        batch_t0 = time.perf_counter()
+        prev_tier_env = os.environ.get("EGOANNOTATE_EXPORT_TIER")
+        prev_sm_env = os.environ.get("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS")
+        prev_snf_env = os.environ.get("EGOANNOTATE_STRICT_NO_FALLBACK")
+        if self.export_tier in ("minimal", "standard", "full"):
+            os.environ["EGOANNOTATE_EXPORT_TIER"] = self.export_tier
+        if self.stage_major:
+            os.environ["EGOANNOTATE_STAGE_MAJOR_PIN_MODELS"] = "1"
+        if self.strict_no_fallback:
+            os.environ["EGOANNOTATE_STRICT_NO_FALLBACK"] = "1"
+        from src.egoannotate.video_io import probe_video_ffprobe, split_long_video_lossless
+        valid_paths: list[Path] = []
+        total_video_dur_s = 0.0
+        preflight_rejected: dict[str, Any] = {}
+        for vp in video_paths:
+            try:
+                pr = probe_video_ffprobe(vp)
+                total_video_dur_s += float(pr.get("duration_s", 0.0))
+                if self.max_clip_s is not None and float(pr.get("duration_s", 0.0)) > self.max_clip_s * 1.05:
+                    parts = split_long_video_lossless(vp, self.out_root / "_auto_split_clips", max_segment_s=self.max_clip_s)
+                    valid_paths.extend(parts)
+                else:
+                    valid_paths.append(vp)
+            except Exception as exc:
+                if self.preflight_media:
+                    preflight_rejected[vp.stem] = {"status": "FAILED_DLQ", "file": vp.name, "error": f"preflight_invalid_media:{exc}"}
+                else:
+                    valid_paths.append(vp)
+        ordered = sorted(valid_paths, key=lambda p: p.stat().st_size, reverse=True)
+        # 2-Phase Stage-Major: pre-warm video metadata/sha256 headers in parallel CPU threads before GPU workers spin up
+        stage_major_prewarm_s = 0.0
+        if self.stage_major and ordered:
+            from concurrent.futures import ThreadPoolExecutor
+            from src.egoannotate.video_io import compute_file_sha256
+
+            t_pw = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=min(4, max(1, os.cpu_count() or 2))) as pw_pool:
+                list(pw_pool.map(compute_file_sha256, ordered))
+            stage_major_prewarm_s = round(time.perf_counter() - t_pw, 3)
         mids = {vp: compute_video_manifest_id(vp) for vp in ordered}
         ep_ids = assign_unique_episode_ids(ordered, manifest_ids=mids)
         work_items: list[BatchWorkItem] = []
@@ -543,11 +610,15 @@ class MultiGPUBatchOrchestrator:
                 results[ep_id] = summary
         else:
             ctx = mp.get_context("spawn")
+            work_q = ctx.Queue()
             result_q = ctx.Queue()
+            active_devs = self.devices[: min(len(self.devices), max(1, len(work_items)))]
+            for item in work_items:
+                work_q.put(item)
+            for _ in active_devs:
+                work_q.put(None)
             procs = []
-            for dev, bucket in zip(self.devices, buckets):
-                if not bucket:
-                    continue
+            for dev in active_devs:
                 p = ctx.Process(
                     target=_gpu_worker_loop,
                     args=(
@@ -555,8 +626,9 @@ class MultiGPUBatchOrchestrator:
                         self.profile,
                         str(self.ledger.db_path),
                         str(self.dlq.dlq_path),
-                        bucket,
+                        work_q,
                         result_q,
+                        len(work_items),
                     ),
                 )
                 p.start()
@@ -606,6 +678,44 @@ class MultiGPUBatchOrchestrator:
                     "error": msg,
                 }
 
+        results.update(preflight_rejected)
+        if prev_tier_env is None:
+            os.environ.pop("EGOANNOTATE_EXPORT_TIER", None)
+        else:
+            os.environ["EGOANNOTATE_EXPORT_TIER"] = prev_tier_env
+        if prev_sm_env is None:
+            os.environ.pop("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS", None)
+        else:
+            os.environ["EGOANNOTATE_STAGE_MAJOR_PIN_MODELS"] = prev_sm_env
+        if prev_snf_env is None:
+            os.environ.pop("EGOANNOTATE_STRICT_NO_FALLBACK", None)
+        else:
+            os.environ["EGOANNOTATE_STRICT_NO_FALLBACK"] = prev_snf_env
+        wall_s = max(time.perf_counter() - batch_t0, 1e-4)
+        gpu_n = max(1, len(self.devices))
+        vid_hrs = total_video_dur_s / 3600.0
+        gpu_hrs = (wall_s * gpu_n) / 3600.0
+        status_counts: dict[str, int] = {}
+        for rec in results.values():
+            st = str(rec.get("status", "UNKNOWN"))
+            status_counts[st] = status_counts.get(st, 0) + 1
+        telemetry = {
+            "schema": "egoannotate_batch_telemetry_v1",
+            "profile": self.profile,
+            "stage_major": self.stage_major,
+            "stage_major_prewarm_s": stage_major_prewarm_s,
+            "strict_no_fallback": self.strict_no_fallback,
+            "export_tier": self.export_tier,
+            "devices": list(self.devices),
+            "videos_submitted": len(video_paths),
+            "preflight_rejected": len(preflight_rejected),
+            "status_counts": status_counts,
+            "total_video_duration_s": round(total_video_dur_s, 3),
+            "batch_wall_s": round(wall_s, 3),
+            "gpu_hours_per_video_hour": round(gpu_hrs / max(vid_hrs, 1e-6), 4) if vid_hrs > 0 else None,
+            "video_hours_per_gpu_hour": round(vid_hrs / max(gpu_hrs, 1e-6), 4) if gpu_hrs > 0 else None,
+        }
+        _atomic_write_json(self.telemetry_path, telemetry)
         ordered_results = dict(sorted(results.items()))
         _atomic_write_json(self.summary_path, ordered_results)
         return ordered_results

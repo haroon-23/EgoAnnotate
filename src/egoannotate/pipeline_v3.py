@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -209,7 +210,9 @@ class EgoAnnotateV3Pipeline:
         if n == 0:
             return metrics
 
-        kf_indices = list(range(0, n, max(1, n // 120)))
+        from src.egoannotate.mask_propagation import select_adaptive_event_keyframes
+        kf_indices = select_adaptive_event_keyframes(frames, base_stride=max(1, n // 48), max_keyframes=64)
+        metrics["adaptive_event_keyframes"] = {"count": len(kf_indices), "sample_indices": kf_indices[:12], "drives_gpu_decode": True}
         kf_images = self._sample_video_frames_by_idx(video_path, kf_indices, fps_ratio=fps_ratio)
         kf_items = sorted(kf_images.items(), key=lambda kv: kv[0])
         kf_keys = [fi for fi, _ in kf_items]
@@ -268,7 +271,7 @@ class EgoAnnotateV3Pipeline:
                 )
                 disc_labels: list[str] = []
                 for obj in scene_info.get("objects", []):
-                    lbl = str(obj["label"]).strip().lower()
+                    lbl = re.sub(r"[_\s]+", " ", str(obj["label"]).strip().lower()).strip()
                     if lbl and lbl not in disc_labels:
                         disc_labels.append(lbl)
                     if lbl and lbl not in active_prompts:
@@ -284,9 +287,12 @@ class EgoAnnotateV3Pipeline:
                 }
 
                 t_cap = time.perf_counter()
+                import os as _os_cap
+
+                max_vlm_segs = max(16, int(_os_cap.environ.get("EGOANNOTATE_MAX_VLM_SEGMENTS", "64")))
                 non_idle = [s for s in segments if s.verb != "idle"]
-                step = max(1, len(non_idle) // 16)
-                chosen = non_idle[::step][:16]
+                step = max(1, len(non_idle) // max_vlm_segs)
+                chosen = non_idle[::step][:max_vlm_segs]
                 mid_idxs = [(s.start_frame + s.end_frame) // 2 for s in chosen]
                 seg_imgs_raw = self._sample_video_frames_by_idx(
                     video_path,
@@ -321,9 +327,51 @@ class EgoAnnotateV3Pipeline:
                 metrics["local_vlm"] = {
                     "model_id": self.cfg.semantic.model_id,
                     "segments_captioned": captioned,
+                    "total_non_idle_segments": len(non_idle),
+                    "fallback_captioned_segments": max(0, len(non_idle) - captioned),
                     "sample_captions": sample_captions,
                     "wall_s": round(time.perf_counter() - t_cap, 2),
                 }
+                all_vlm_caps = [s.semantic_description for s in chosen if s.semantic_description] or sample_captions
+                if all_vlm_caps:
+                    _stop_nouns = {
+                        "target object", "object", "objects", "hand", "hands",
+                        "left hand", "right hand", "both hands", "it", "them",
+                        "position", "posture", "surface", "area", "workspace",
+                    }
+                    noun_counts: dict[str, int] = {}
+                    for cap in all_vlm_caps:
+                        m_obj = re.search(
+                            r"^[A-Za-z]+(?:\s+(?:up|down|out|in|off|on))?\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z\s-]{1,28}?)(?:\s+(?:with|on|onto|into|to|from|using|against|across|over|under|by)\b|\.)",
+                            cap.strip(),
+                            flags=re.IGNORECASE,
+                        )
+                        if m_obj:
+                            cand = re.sub(r"[_\s]+", " ", m_obj.group(1).strip().lower()).strip(" -")
+                            if cand and cand not in _stop_nouns:
+                                noun_counts[cand] = noun_counts.get(cand, 0) + 1
+                        m_tool = re.search(r"\busing\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z\s-]{1,24}?)(?:\.|,|$)", cap.strip(), flags=re.IGNORECASE)
+                        if m_tool:
+                            tc = re.sub(r"[_\s]+", " ", m_tool.group(1).strip().lower()).strip(" -")
+                            if tc and tc not in _stop_nouns:
+                                noun_counts[tc] = noun_counts.get(tc, 0) + 2
+                                discovered_roles.setdefault(tc.replace(" ", "_"), "tool")
+                    ranked_mined = [k for k, _ in sorted(noun_counts.items(), key=lambda kv: kv[1], reverse=True)]
+                    if not disc_labels and ranked_mined:
+                        disc_labels = ranked_mined[:6]
+                    else:
+                        for cand in ranked_mined:
+                            if noun_counts[cand] >= 2 and cand not in disc_labels and len(disc_labels) < 8:
+                                disc_labels.append(cand)
+                    if disc_labels:
+                        language.discovered_objects = list(disc_labels)
+                        metrics["qwen3_scene_discovery"]["discovered_objects"] = list(disc_labels)
+                if language.task_goal == "Manipulate target object with hand." and language.discovered_objects:
+                    language.task_goal = f"Manipulate {', '.join(language.discovered_objects[:3])} in {language.environment_tag.replace('_', ' ')}."
+                if disc_labels:
+                    active_prompts = [p.replace("_", " ").strip() for p in disc_labels if p.strip()]
+                    if len(active_prompts) < 2:
+                        active_prompts.extend([p for p in ("tool", "workpiece", "container") if p not in active_prompts])
                 qwen_completed = True
             finally:
                 qwen_annotator.release_vram()
@@ -340,44 +388,63 @@ class EgoAnnotateV3Pipeline:
             )
             label_counts: dict[str, int] = {}
             total_dets = 0
+            from src.egoannotate.mask_propagation import associate_objects_hungarian_iou
+            from src.egoannotate.schemas import ManipulatedObjectState
             batch_dets = det.detect_batch(kf_bgrs, batch_size=dino_bs)
+            raw_kf_dets: dict[int, list[dict[str, Any]]] = {}
             for fi, dets in zip(kf_keys, batch_dets):
                 total_dets += len(dets)
-                if dets:
-                    best = max(dets, key=lambda d: float(d["score"]))
-                    lbl = str(best["label"]).strip().replace(" ", "_") or "manipulated_object"
-                    kf_labels[fi] = lbl
-                    kf_boxes[fi] = [float(v) for v in best["bbox_xyxy"]]
-                    label_counts[lbl] = label_counts.get(lbl, 0) + 1
+                norm_dets = []
+                for d in dets:
+                    lbl_d = str(d["label"]).strip().replace(" ", "_") or "manipulated_object"
+                    norm_dets.append({"label": lbl_d, "score": float(d["score"]), "bbox_xyxy": [float(v) for v in d["bbox_xyxy"]]})
+                    label_counts[lbl_d] = label_counts.get(lbl_d, 0) + 1
+                raw_kf_dets[fi] = norm_dets
+            tracked_kf_dets = associate_objects_hungarian_iou(raw_kf_dets, max_tracks=3)
+            for fi, tdets in tracked_kf_dets.items():
+                if tdets:
+                    kf_labels[fi] = str(tdets[0]["label"])
+                    kf_boxes[fi] = list(tdets[0]["bbox_xyxy"])
 
-            if kf_labels:
-                sorted_kfs = sorted(kf_labels.keys())
-                for fr in frames:
-                    if not fr.objects:
-                        continue
-                    nearest = min(sorted_kfs, key=lambda k: abs(k - fr.frame_idx))
-                    if abs(nearest - fr.frame_idx) <= 60:
-                        lbl = kf_labels[nearest]
-                        fr.objects[0].label = lbl
-                        role_val = discovered_roles.get(lbl, "workpiece")
-                        if role_val in (
-                            "held_object",
-                            "target_object",
-                            "tool",
-                            "container",
-                            "workpiece",
-                        ):
-                            fr.objects[0].role = role_val  # type: ignore[assignment]
+            if tracked_kf_dets:
+                sorted_kfs = sorted(k for k, v in tracked_kf_dets.items() if v)
+                if sorted_kfs:
+                    for fr in frames:
+                        nearest = min(sorted_kfs, key=lambda k: abs(k - fr.frame_idx))
+                        if abs(nearest - fr.frame_idx) <= 120:
+                            tdets = tracked_kf_dets[nearest]
+                            for idx_o, td in enumerate(tdets):
+                                lbl = str(td["label"])
+                                role_val = discovered_roles.get(lbl, "workpiece")
+                                role_clean = role_val if role_val in ("held_object", "target_object", "tool", "container", "workpiece") else "workpiece"
+                                if idx_o < len(fr.objects):
+                                    fr.objects[idx_o].track_id = int(td["track_id"])
+                                    fr.objects[idx_o].label = lbl
+                                    fr.objects[idx_o].score = max(float(fr.objects[idx_o].score), float(td["score"]))
+                                    fr.objects[idx_o].bbox_xyxy = list(td["bbox_xyxy"])
+                                    fr.objects[idx_o].role = role_clean  # type: ignore[assignment]
+                                else:
+                                    fr.objects.append(ManipulatedObjectState(
+                                        track_id=int(td["track_id"]), label=lbl, score=float(td["score"]),
+                                        bbox_xyxy=list(td["bbox_xyxy"]), role=role_clean,  # type: ignore[arg-type]
+                                    ))
 
             top_labels = sorted(label_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
             metrics["grounding_dino"] = {
-                "keyframes": len(kf_images),
+                "keyframes": len(kf_bgrs),
+                "total_frames": len(frames),
+                "keyframe_coverage_ratio": round(len(kf_bgrs) / max(len(frames), 1), 4),
                 "batch_size": dino_bs,
+                "prompts_used": list(active_prompts),
                 "total_detections": total_dets,
-                "top_labels": top_labels,
+                "vlm_proposed_objects": list(language.discovered_objects),
+                "dino_verified_objects": [k for k, _ in sorted(label_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]],
+                "top_labels": dict(sorted(label_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]),
                 "wall_s": round(time.perf_counter() - t0, 2),
             }
-            if constrained_vram:
+            import os as _os, torch as _th
+            _pin_vram = _os.environ.get("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS") == "1" and _th.cuda.is_available() and _th.cuda.get_device_properties(0).total_memory >= 20 * (1024 ** 3)
+            if constrained_vram and not _pin_vram:
                 del det
                 clear_gpu_model_cache()
 
@@ -406,23 +473,17 @@ class EgoAnnotateV3Pipeline:
                     float(iou_val),
                     list(seg_res[0]["polygon_norm"]),
                 )
+            prop_stats: dict[str, Any] = {"propagation_mode": "none", "frames_propagated": 0, "coverage_ratio": 0.0}
             if kf_mask_info:
-                sorted_mkfs = sorted(kf_mask_info.keys())
-                for fr in frames:
-                    if not fr.objects:
-                        continue
-                    nearest = min(sorted_mkfs, key=lambda k: abs(k - fr.frame_idx))
-                    if abs(nearest - fr.frame_idx) <= 45:
-                        area_f, iou_v, poly = kf_mask_info[nearest]
-                        fr.objects[0].mask_area_frac = area_f
-                        fr.objects[0].mask_iou_with_hand = iou_v
-                        fr.objects[0].mask_polygon_norm = poly
-            metrics["sam21"] = {
-                "available": sam21.available,
-                "keyframes_segmented": len(kf_mask_info),
-                "wall_s": round(time.perf_counter() - t0, 2),
-            }
-            if constrained_vram:
+                from src.egoannotate.mask_propagation import propagate_masks_dense_30hz
+                prop_stats = propagate_masks_dense_30hz(
+                    frames, kf_mask_info, video_path=video_path, fps_ratio=fps_ratio,
+                    max_propagate_gap=150, img_width=int(w_im), img_height=int(h_im),
+                )
+            metrics["sam21"] = {"available": sam21.available, "keyframes_segmented": len(kf_mask_info), **prop_stats, "wall_s": round(time.perf_counter() - t0, 2)}
+            import os as _os, torch as _th
+            _pin_vram = _os.environ.get("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS") == "1" and _th.cuda.is_available() and _th.cuda.get_device_properties(0).total_memory >= 20 * (1024 ** 3)
+            if constrained_vram and not _pin_vram:
                 del sam21
                 clear_gpu_model_cache()
 
@@ -486,16 +547,18 @@ class EgoAnnotateV3Pipeline:
                 kf_normals[fi] = [float(v) for v in dout["mean_normal"]]
                 fr_opt = frames_by_idx.get(fi)
                 box_opt = kf_boxes.get(fi)
-                if fr_opt is not None and fr_opt.objects and box_opt is not None:
+                if fr_opt is not None and fr_opt.objects:
                     h_im, w_im = bgr.shape[:2]
-                    xyz_cam, _ = lift_box_to_3d_centroid(
-                        box_opt,
-                        dout["depth_m"],
-                        dout["intrinsics_3x3"],
-                        w_im,
-                        h_im,
-                    )
-                    fr_opt.objects[0].pos_world_m = xyz_cam
+                    from scipy.spatial.transform import Rotation as _Rot
+                    r_wc = _Rot.from_quat(fr_opt.camera_pose.quat_xyzw_world).as_matrix()
+                    t_wc = np.asarray(fr_opt.camera_pose.pos_world_m, dtype=np.float64)
+                    for idx_obj, obj_st in enumerate(fr_opt.objects[:3]):
+                        b_lift = obj_st.bbox_xyxy if len(obj_st.bbox_xyxy) == 4 else (box_opt if idx_obj == 0 else None)
+                        if b_lift is None:
+                            continue
+                        xyz_cam, _ = lift_box_to_3d_centroid(b_lift, dout["depth_m"], dout["intrinsics_3x3"], w_im, h_im)
+                        xyz_w = (r_wc @ np.asarray(xyz_cam, dtype=np.float64)) + t_wc
+                        obj_st.pos_world_m = [round(float(v), 5) for v in xyz_w]
 
             if kf_normals:
                 sorted_nkfs = sorted(kf_normals.keys())
@@ -513,19 +576,32 @@ class EgoAnnotateV3Pipeline:
                 if scale_prov.is_calibrated_metric
                 else "estimated_metric_monocular"
             )
-            scale_prov.scale_uncertainty_pct = (
-                4.5 if scale_prov.is_calibrated_metric else (6.5 if is_metric else 8.5)
-            )
+            if len(med_depths) >= 4:
+                md_arr = np.asarray(med_depths, dtype=np.float64)
+                md_med = max(float(np.median(md_arr)), 0.1)
+                rel_iqr_pct = float((np.percentile(md_arr, 75) - np.percentile(md_arr, 25)) / md_med * 100.0)
+            else:
+                rel_iqr_pct = 6.0
+            if scale_prov.is_calibrated_metric:
+                emp_unc = float(np.clip(2.0 + 0.15 * rel_iqr_pct, 1.5, 8.0))
+            elif is_metric:
+                emp_unc = float(np.clip(7.0 + 0.35 * rel_iqr_pct, 5.5, 25.0))
+            else:
+                emp_unc = float(np.clip(10.0 + 0.40 * rel_iqr_pct, 8.0, 30.0))
+            scale_prov.scale_uncertainty_pct = round(emp_unc, 2)
             depth_metric_entry = {
                 "backend_used": actual_backend,
-                "is_metric": is_metric,
+                "is_monocular_metric_estimate": bool(is_metric),
+                "is_calibrated_metric": bool(scale_prov.is_calibrated_metric),
                 "keyframes": len(med_depths),
                 "batch_size": depth_bs,
                 "median_depth_mean": round(float(np.mean(med_depths)), 4) if med_depths else 0.0,
+                "median_depth_iqr_pct": round(rel_iqr_pct, 2),
                 "wall_s": round(time.perf_counter() - t0, 2),
             }
             metrics["metric_depth"] = depth_metric_entry
-            metrics["depth_anything_v2_small"] = depth_metric_entry
+            if actual_backend == "depth_anything_v2_small_apache":
+                metrics["depth_anything_v2_small"] = depth_metric_entry
 
         # 4. Legacy Local Apache-2.0 VLM Segment Captioning (SmolVLM2 / Qwen2.5-VL)
         if (not qwen_completed) and self.cfg.semantic.vlm_backend in (
@@ -620,6 +696,7 @@ class EgoAnnotateV3Pipeline:
         )
         cache_hit = cached is not None
         gloved_filled = 0
+        slam_metrics: dict[str, Any] = {"backend": "opencv_essential_vo", "pose_graph_applied": False}
         hand_backend_used = self.cfg.perception.hand_backend
 
         if cached is not None:
@@ -675,7 +752,9 @@ class EgoAnnotateV3Pipeline:
                             continue
                         seen.add(fi)
                         sharp, luma = compute_frame_image_quality(fr)
-                        cam_pose = vo.step(fr, fi, chunk.chunk_id, dt_s)
+                        from src.egoannotate.geometry_world import build_dynamic_hand_mask
+                        dyn_mask = build_dynamic_hand_mask(fr.shape[:2], frames[-1].left_hand, frames[-1].right_hand) if frames else None
+                        cam_pose = vo.step(fr, fi, chunk.chunk_id, dt_s, dynamic_mask=dyn_mask)
                         if rtmw_tracker is not None:
                             lh, rh, body = rtmw_tracker.process_frame(fr, ts)
                         else:
@@ -727,12 +806,18 @@ class EgoAnnotateV3Pipeline:
                 reader.intrinsics,
                 self.cfg.geometry.depth_backend,
             )
+            from src.egoannotate.slam_gpu import LoopClosureEdge, run_gpu_metric_slam_or_pgo
+            lc_edges = [LoopClosureEdge(src_frame=s_i, dst_frame=d_i, rel_pos_world_m=rel_p) for s_i, d_i, rel_p in getattr(vo, "loop_closure_edges", [])]
+            vipe_sc = next((c for c in (v_path.with_suffix(".vipe.npz"), v_path.parent / f"{v_path.stem}_vipe.npz") if c.exists()), None)
+            slam_metrics = run_gpu_metric_slam_or_pgo(frames, scale_prov, lc_edges, requested_backend=str(self.cfg.geometry.vo_backend), dt_s=dt_s, vipe_pose_sidecar=vipe_sc)
             if self.cfg.geometry.metric_depth_path:
                 fuse_metric_depth_stream(
                     frames,
                     scale_prov,
                     Path(self.cfg.geometry.metric_depth_path),
                     has_calibrated_intrinsics=bool(self.cfg.geometry.calibration_yaml),
+                    img_width=reader.intrinsics.width,
+                    img_height=reader.intrinsics.height,
                 )
             if self.cfg.geometry.imu_path:
                 apply_hardware_imu_gravity_alignment(
@@ -741,7 +826,7 @@ class EgoAnnotateV3Pipeline:
                     Path(self.cfg.geometry.imu_path),
                 )
             sparse_pts = vo.sparse_world_points[:500]
-            if use_cache:
+            if use_cache and os.environ.get("EGOANNOTATE_SKIP_STAGE1_CACHE", "0") != "1":
                 cp = self._stage1_cache_path(reader.sha256, target_fps_tag=fps_tag)
                 cp.write_text(
                     json.dumps(
@@ -757,6 +842,21 @@ class EgoAnnotateV3Pipeline:
                     ),
                     encoding="utf-8",
                 )
+                try:
+                    max_cache_bytes = int(os.environ.get("EGOANNOTATE_MAX_CACHE_MB", "2048")) * 1024 * 1024
+                    cache_files = sorted(
+                        cp.parent.glob("stage1_*.json"),
+                        key=lambda pf: pf.stat().st_mtime,
+                    )
+                    total_c = sum(pf.stat().st_size for pf in cache_files)
+                    while total_c > max_cache_bytes and len(cache_files) > 1:
+                        victim = cache_files.pop(0)
+                        if victim == cp:
+                            continue
+                        total_c -= victim.stat().st_size
+                        victim.unlink(missing_ok=True)
+                except OSError:
+                    pass
         stage_timings["stage1_perception_geometry_s"] = round(time.perf_counter() - t1, 3)
         print(f"[{ep_id}] Stage 1 done: {len(frames)} frames in {stage_timings['stage1_perception_geometry_s']}s (hand={hand_backend_used})", flush=True)
 
@@ -792,6 +892,8 @@ class EgoAnnotateV3Pipeline:
         elif scale_prov.is_calibrated_metric:
             scale_prov.depth_provenance = "calibrated_stereo_imu"
 
+        from src.egoannotate.mask_propagation import compute_velocity_coherent_contacts
+        vel_coherent_contacts = compute_velocity_coherent_contacts(frames)
         contact_counts = annotate_contact_and_tactile_events(frames)
         populate_canonical_delta_actions(frames)
         segments = enforce_gap_free_hierarchical_segments(frames, segments, language)
@@ -805,6 +907,52 @@ class EgoAnnotateV3Pipeline:
         retargeting_summary = {name: traj.metrics for name, traj in retargeted.items()}
         stage_timings["stage3_retargeting_s"] = round(time.perf_counter() - t3, 3)
 
+        backends_cfg = {
+            "hand_pose": self.cfg.perception.hand_backend,
+            "vo_slam": self.cfg.geometry.vo_backend,
+            "depth": self.cfg.geometry.depth_backend,
+            "object_detector": self.cfg.perception.detector_backend,
+            "object_segmenter": self.cfg.perception.segmenter_backend,
+            "vlm": self.cfg.semantic.vlm_backend,
+        }
+        backends_exec = {
+            "hand_pose": hand_backend_used,
+            "vo_slam": str(slam_metrics.get("backend", "opencv_essential_vo")),
+            "depth": (
+                gpu_metrics.get("metric_depth", {}).get("backend_used")
+                or ("hardware_metric_depth" if self.cfg.geometry.metric_depth_path else "none")
+            ),
+            "object_detector": (
+                "grounding_dino_apache" if "grounding_dino" in gpu_metrics else "opencv_motion_roi"
+            ),
+            "object_segmenter": (
+                "sam21_apache" if (gpu_metrics.get("sam21", {}).get("available") or ("grounding_dino" in gpu_metrics and int(gpu_metrics["grounding_dino"].get("total_detections", 0)) == 0)) else "opencv_roi_mask"
+            ),
+            "vlm": language.vlm_backend,
+        }
+        degradations: list[dict[str, str]] = []
+        for stage_k, cfg_v in backends_cfg.items():
+            exec_v = str(backends_exec.get(stage_k, ""))
+            if str(cfg_v) not in ("", "none", "auto", "disabled") and exec_v != str(cfg_v) and not (str(cfg_v) == "opencv_essential_vo" and exec_v == "opencv_essential_vo_pgo"):
+                degradations.append({
+                    "stage": stage_k,
+                    "configured": str(cfg_v),
+                    "executed": exec_v,
+                    "severity": "warn",
+                    "reason": "backend_fallback_or_cpu_profile",
+                })
+        if hand_backend_used == "rtmw_133_apache":
+            degradations.append({
+                "stage": "commercial_ip_notice",
+                "configured": "rtmw_133_apache",
+                "executed": "rtmw_133_apache",
+                "severity": "info",
+                "reason": "mixed_training_data_cocktail14_use_gpu_prod_strict_clean_for_single_vendor_ip",
+            })
+        warn_degs = [d for d in degradations if d.get("severity") == "warn"]
+        if bool(getattr(self.cfg.runtime, "fail_on_degradation", False)) and warn_degs:
+            summary_deg = "; ".join(f"{d['stage']}:{d['configured']}->{d['executed']}" for d in warn_degs)
+            raise RuntimeError(f"StrictNoFallbackViolation (--strict-no-fallback): {summary_deg}")
         video_meta = reader.build_metadata(processed_frames=len(frames))
         ir = EpisodeIR(
             schema_version="4.0.0",
@@ -824,8 +972,12 @@ class EgoAnnotateV3Pipeline:
             provenance={
                 "stage1_cache_hit": cache_hit,
                 "hand_backend_used": hand_backend_used,
+                "backends_configured": backends_cfg,
+                "backends_executed": backends_exec,
+                "degradations": degradations,
                 "gloved_hand_dropouts_filled": gloved_filled,
                 "contact_events": contact_counts,
+                "velocity_coherent_contacts": vel_coherent_contacts,
                 "depth_provenance": scale_prov.depth_provenance,
                 "external_tactile": ext_tactile_info,
                 "stage_timings_s": stage_timings,
@@ -833,16 +985,49 @@ class EgoAnnotateV3Pipeline:
             },
         )
 
-        # Stage 4: Gate-compliant annotations/retargeting -> Exports -> Synchronized Reports
+        # Stage 4: Gate-compliant annotations/retargeting -> Exports -> Robot Replay -> Synchronized Reports
         t4 = time.perf_counter()
+        t4a = time.perf_counter()
         prepared_gate = (
             prepare_annotations_and_retargeting(ir, out_dir)
             if self.cfg.export.emit_gate_artifacts
             else None
         )
+        stage_timings["stage4a_gate_prep_s"] = round(time.perf_counter() - t4a, 3)
+
+        t4b = time.perf_counter()
         export_summary = export_all_formats(ir, retargeted, v_path, out_dir, self.cfg)
+        stage_timings["stage4b_format_exports_s"] = round(time.perf_counter() - t4b, 3)
+
+        t4c = time.perf_counter()
         if self.cfg.export.export_robot_replay:
             export_summary["robot_replay"] = export_robot_controller_bundle(ir, retargeted, out_dir, self.cfg)
+        stage_timings["stage4c_robot_replay_s"] = round(time.perf_counter() - t4c, 3)
+
+        # Gate final episode quality verdict on privacy & physics replay (G01-clean assignment)
+        base_perception_verdict = str(ir.quality.verdict)
+        priv_pass_ok = bool(
+            ir.privacy_audit.get("privacy_pass", True)
+            and int(ir.privacy_audit.get("verified_unblurred_faces", 0)) == 0
+        )
+        replay_ok = bool(
+            export_summary.get("robot_replay", {}).get("sim_replay_ready", False)
+            if self.cfg.export.export_robot_replay
+            else True
+        )
+        gated_verdict: Any = base_perception_verdict
+        if not priv_pass_ok:
+            gated_verdict = "QUARANTINE"
+            if "privacy_gate_failed" not in ir.quality.flags:
+                ir.quality.flags.append("privacy_gate_failed")
+        elif not replay_ok:
+            if base_perception_verdict == "PASS":
+                gated_verdict = "WARN"
+            if "physics_replay_not_ready" not in ir.quality.flags:
+                ir.quality.flags.append("physics_replay_not_ready")
+        ir.quality.verdict = gated_verdict
+
+        t4d = time.perf_counter()
         if prepared_gate is not None and "lerobot_v3" in export_summary:
             consent_p = (
                 Path(self.cfg.privacy.consent_manifest_path)
@@ -858,6 +1043,7 @@ class EgoAnnotateV3Pipeline:
                 cfg=self.cfg,
                 consent_manifest_path=consent_p,
             )
+        stage_timings["stage4d_gate_deliverables_s"] = round(time.perf_counter() - t4d, 3)
         stage_timings["stage4_export_s"] = round(time.perf_counter() - t4, 3)
         stage_timings["total_wall_s"] = round(time.perf_counter() - t_start, 3)
         print(f"[{ep_id}] Timings: S1={stage_timings['stage1_perception_geometry_s']}s S2b_GPU={stage_timings['stage2b_gpu_enrichment_s']}s S3_IK={stage_timings['stage3_retargeting_s']}s S4_Export={stage_timings['stage4_export_s']}s Total={stage_timings['total_wall_s']}s", flush=True)
@@ -868,8 +1054,29 @@ class EgoAnnotateV3Pipeline:
             "video": video_meta.model_dump(),
             "depth_provenance": scale_prov.depth_provenance,
             "hand_backend_used": hand_backend_used,
+            "backends_configured": ir.provenance.get("backends_configured", {}),
+            "backends_executed": ir.provenance.get("backends_executed", {}),
             "gloved_hand_dropouts_filled": gloved_filled,
+            "hand_stats": {
+                "left_valid_ratio": round(float(np.mean([1.0 if f.left_hand.detected else 0.0 for f in frames])) if frames else 0.0, 4),
+                "right_valid_ratio": round(float(np.mean([1.0 if f.right_hand.detected else 0.0 for f in frames])) if frames else 0.0, 4),
+                "any_hand_valid_ratio": round(float(np.mean([1.0 if (f.left_hand.detected or f.right_hand.detected) else 0.0 for f in frames])) if frames else 0.0, 4),
+                "bimanual_valid_ratio": round(float(np.mean([1.0 if (f.left_hand.detected and f.right_hand.detected) else 0.0 for f in frames])) if frames else 0.0, 4),
+                "gloved_dropouts_interpolated": int(gloved_filled),
+                "interpolated_hand_frame_ratio": round(float(gloved_filled) / max(len(frames) * 2, 1), 4),
+            },
             "contact_events": contact_counts,
+            "contact_event_units": {
+                "grasp_onset": "events",
+                "release": "events",
+                "sustained_contact": "hand_frames",
+                "tool_workpiece_contact": "hand_frames",
+                "sustained_contact_ratio_of_valid_hand_frames": round(
+                    float(contact_counts.get("sustained_contact", 0))
+                    / max(sum((1 if f.left_hand.detected else 0) + (1 if f.right_hand.detected else 0) for f in frames), 1),
+                    4,
+                ),
+            },
             "language": {
                 "task_goal": language.task_goal,
                 "environment_tag": language.environment_tag,
@@ -877,24 +1084,44 @@ class EgoAnnotateV3Pipeline:
                 "subtasks_count": len(language.subtasks),
                 "segments_count": len(segments),
                 "discovered_objects": language.discovered_objects,
+                "vlm_captioned_segments": gpu_metrics.get("local_vlm", {}).get("segments_captioned", 0),
+                "total_non_idle_segments": sum(1 for s in segments if s.verb != "idle"),
             },
             "robot_replay": {
-                "vla_training_ready": export_summary.get("robot_replay", {}).get("vla_training_ready", True),
+                "vla_training_ready": bool(
+                    priv_pass_ok
+                    and ir.quality.dimensions.hand_visibility >= 0.25
+                    and replay_ok
+                ),
                 "sim_replay_ready": export_summary.get("robot_replay", {}).get("sim_replay_ready", False),
+                "all_embodiments_sim_replay_ready": export_summary.get("robot_replay", {}).get("all_embodiments_sim_replay_ready", False),
+                "sim_replay_passed_embodiments": export_summary.get("robot_replay", {}).get("sim_replay_passed_embodiments", []),
+                "sim_replay_failed_embodiments": export_summary.get("robot_replay", {}).get("sim_replay_failed_embodiments", []),
                 "hardware_replay_ready": export_summary.get("robot_replay", {}).get("hardware_replay_ready", False),
                 "replay_blockers": export_summary.get("robot_replay", {}).get("replay_blockers", []),
                 "certificate_path": export_summary.get("robot_replay", {}).get("certificate_path"),
             },
             "quality": {
-                "robot_readiness_score": quality.robot_readiness_score,
-                "verdict": quality.verdict,
+                "robot_readiness_score": ir.quality.robot_readiness_score,
+                "verdict": ir.quality.verdict,
+                "base_perception_verdict": base_perception_verdict,
                 "flags": quality.flags,
                 "dimensions": quality.dimensions.model_dump(),
             },
             "retargeting": retargeting_summary,
             "exports": export_summary,
             "privacy_audit": ir.privacy_audit,
+            "consent_audit": {
+                "consent_manifest_configured": bool(self.cfg.privacy.consent_manifest_path),
+                "consent_manifest_path": self.cfg.privacy.consent_manifest_path,
+                "status": (
+                    export_summary.get("gate_artifacts", {}).get("consent_status")
+                    or ("manifest_provided" if self.cfg.privacy.consent_manifest_path else "unconfigured_external_required")
+                ),
+            },
             "timings_s": stage_timings,
+            "degradations": degradations,
+            "slam_refinement": slam_metrics,
             "gpu_enrichment": gpu_metrics,
         }
         (out_dir / "run_report.json").write_text(json.dumps(run_report, indent=2), encoding="utf-8")

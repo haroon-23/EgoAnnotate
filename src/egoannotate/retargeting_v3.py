@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 import yaml
-from scipy.signal import savgol_filter
+from scipy.signal import butter, savgol_filter, sosfiltfilt
 from scipy.spatial.transform import Rotation
 
 from src.egoannotate.config import RetargetingConfig
@@ -46,6 +46,7 @@ class EmbodimentTrajectory:
     fk_pos_error_mm: np.ndarray
     metrics: dict[str, Any]
     segment_feasibility: list[dict[str, Any]]
+    feasible_mask: np.ndarray | None = None
 
 
 def _parse_floats(raw: str | None, default: list[float]) -> np.ndarray:
@@ -274,6 +275,9 @@ def solve_arm_trajectory_ik(
     smooth_window: int = 7,
     clamp_reach: bool = True,
     ik_backend: str = "auto",
+    table_z_m: float | None = None,
+    target_quats_xyzw: np.ndarray | None = None,
+    orientation_weight: float = 0.0,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized GPU/CPU batched IK across frames 0..N-1 (with SciPy fallback)."""
     actuated = [j for j in chain if j.joint_type in ("revolute", "continuous", "prismatic")]
@@ -296,7 +300,10 @@ def solve_arm_trajectory_ik(
             smooth_window=smooth_window,
             clamp_reach=clamp_reach,
             backend=ik_backend,
-        )
+        table_z_m=table_z_m,
+        target_quats_xyzw=target_quats_xyzw,
+        orientation_weight=orientation_weight,
+    )
         return [j.name for j in actuated], q_b, ee_b, err_b
 
     lows = np.array([j.lower for j in actuated], dtype=np.float64)
@@ -374,6 +381,7 @@ def _build_arm_targets(
     table_z_m: float,
     enforce_table_clearance: bool,
     table_z_margin_m: float,
+    dt_s: float = 1.0 / 30.0,
 ) -> np.ndarray:
     """Map human world-frame wrist trajectory into the robot's reachable workspace with table clearance."""
     raw = []
@@ -394,17 +402,19 @@ def _build_arm_targets(
     for c in range(3):
         arr[:, c] = np.interp(t_idx, v_idx, arr[v_idx, c])
 
-    # Physics-aware spike clamp (<= 2.5 m/s per frame at 30 Hz = 0.085m) + gentle exponential filter
+    # Physics-aware spike clamp (<= 1.4 m/s) + zero-phase 3.0 Hz low-pass before IK
     if len(arr) >= 3:
-        max_step_m = 0.085
+        max_step_m = min(0.05, 1.4 * max(float(dt_s), 1e-3))
         filtered = arr.copy()
-        alpha_arm = 0.55
         for i in range(1, len(filtered)):
             delta = filtered[i] - filtered[i - 1]
             dist = float(np.linalg.norm(delta))
             if dist > max_step_m:
                 filtered[i] = filtered[i - 1] + delta * (max_step_m / dist)
-            filtered[i] = alpha_arm * filtered[i] + (1.0 - alpha_arm) * filtered[i - 1]
+        sample_hz = 1.0 / max(float(dt_s), 1e-4)
+        if len(filtered) >= 15 and sample_hz > 8.0:
+            sos = butter(3, 3.0 / (0.5 * sample_hz), btype="low", output="sos")
+            filtered = sosfiltfilt(sos, filtered, axis=0, padlen=min(12, len(filtered) - 1))
         arr = filtered
 
     human_center = np.median(arr, axis=0)
@@ -471,14 +481,14 @@ def _map_dexterous_hand_joints(
     joints_per_hand: int,
     lower_rad: float,
     upper_rad: float,
+    dt_s: float = 1.0 / 30.0,
 ) -> tuple[list[str], np.ndarray]:
-    """EgoScale-aligned dexterous hand retargeting (10-DoF G1, 16-DoF Allegro, 22-DoF Sharpa):
-    21-kpt anatomical joint extraction, dropout interpolation, exponential low-pass & velocity clamp.
-    """
+    """EgoScale-aligned dexterous hand retargeting with dt-scaled velocity clamp (<= 2.0 rad/s)."""
     n = len(frames)
     names: list[str] = []
     cols: list[np.ndarray] = []
     t_idx = np.arange(n, dtype=np.float64)
+    max_dq = min(0.08, 2.0 * max(float(dt_s), 1e-3))
 
     for side in sides:
         valid_mask = np.array([(f.left_hand if side == "left" else f.right_hand).detected for f in frames], dtype=bool)
@@ -496,8 +506,7 @@ def _map_dexterous_hand_joints(
                 raw_mat[:, j] = np.interp(t_idx, v_idx, raw_mat[v_idx, j])
 
         if n >= 2:
-            alpha = 0.35
-            max_dq = 0.22
+            alpha = 0.25
             for i in range(1, n):
                 ema = alpha * raw_mat[i] + (1.0 - alpha) * raw_mat[i - 1]
                 step = np.clip(ema - raw_mat[i - 1], -max_dq, max_dq)
@@ -508,9 +517,9 @@ def _map_dexterous_hand_joints(
             cols.append(np.clip(raw_mat[:, j], lower_rad, upper_rad).astype(np.float32))
 
     mat = np.column_stack(cols).astype(np.float64) if cols else np.zeros((n, 0), dtype=np.float64)
-    if n >= 7 and mat.shape[1] > 0:
+    if n >= 11 and mat.shape[1] > 0:
         for k in range(mat.shape[1]):
-            mat[:, k] = np.clip(savgol_filter(mat[:, k], window_length=7, polyorder=2), lower_rad, upper_rad)
+            mat[:, k] = np.clip(savgol_filter(mat[:, k], window_length=11, polyorder=3), lower_rad, upper_rad)
     return names, mat.astype(np.float32)
 
 
@@ -562,6 +571,7 @@ def retarget_embodiment_from_yaml(
             table_z_m=float(arm_cfg.get("table_z_m", 0.0)),
             enforce_table_clearance=cfg.enforce_table_clearance,
             table_z_margin_m=cfg.table_z_margin_m,
+            dt_s=dt_s,
         )
         arm_targets_by_side[side] = targets
 
@@ -587,15 +597,19 @@ def retarget_embodiment_from_yaml(
         targets = arm_targets_by_side[side]
         if cfg.clamp_workspace_reach:
             targets = clamp_targets_to_workspace(targets, chain)
+        arm_quats = np.array([(f.left_hand if side == "left" else f.right_hand).wrist_quat_xyzw_world for f in frames], dtype=np.float32)
         j_names, q_arm, ee_ach, err_mm = solve_arm_trajectory_ik(
             chain=chain,
             targets_base_m=targets,
             dt_s=dt_s,
-            max_vel_radps=float(arm_cfg.get("max_joint_vel_radps", 2.4)),
+            max_vel_radps=min(float(arm_cfg.get("max_joint_vel_radps", 2.0)), 1.9),
             enforce_limits=cfg.enforce_joint_limits,
             smooth_window=cfg.smoothness_window,
             clamp_reach=cfg.clamp_workspace_reach,
             ik_backend=cfg.ik_backend,
+            table_z_m=(float(arm_cfg.get("table_z_m", 0.0)) if cfg.enforce_table_clearance else None),
+            target_quats_xyzw=arm_quats,
+            orientation_weight=float(arm_cfg.get("orientation_weight", 0.08)),
         )
         prefixed = [f"{side}_{jn}" for jn in j_names]
         all_joint_names.extend(prefixed)
@@ -639,6 +653,7 @@ def retarget_embodiment_from_yaml(
             joints_per_hand=int(dh.get("joints_per_hand", 16)),
             lower_rad=float(dh.get("lower_rad", 0.0)),
             upper_rad=float(dh.get("upper_rad", 1.55)),
+            dt_s=dt_s,
         )
         all_joint_names.extend(d_names)
         q_blocks.append(d_mat)
@@ -695,11 +710,49 @@ def retarget_embodiment_from_yaml(
     else:
         smooth_score = 1.0
 
-    ik_score = float(np.clip(1.0 - mean_fk_mm / 150.0, 0.0, 1.0)) if arm_err_list else 1.0
-    overall_feasibility = round(
-        0.40 * ik_score + 0.25 * (limit_pct / 100.0) + 0.20 * smooth_score + 0.15 * (table_pct / 100.0),
-        4,
-    )
+    feasible_mask = np.ones(n_frames, dtype=bool)
+    if qpos.ndim == 2 and qpos.shape[1] > 0:
+        feasible_mask &= np.all(np.isfinite(qpos), axis=1)
+        if n_frames >= 2:
+            dq_speed = np.max(np.abs(np.diff(qpos.astype(np.float64), axis=0)) / max(dt_s, 1e-4), axis=1)
+            max_allowed_v = max((float(a.get("max_joint_vel_radps", 2.8)) for a in arms_spec), default=6.0) * 1.15
+            speed_ok = np.ones(n_frames, dtype=bool)
+            speed_ok[1:] = dq_speed <= max_allowed_v
+            feasible_mask &= speed_ok
+    if arm_err_list:
+        feasible_mask &= fk_err_mm <= 50.0
+        for arm_cfg, ee_ach in zip(arms_spec, arm_achieved_list):
+            min_z_f = float(arm_cfg.get("table_z_m", -1.0)) - 0.02
+            feasible_mask &= ee_ach[:, 2] >= min_z_f
+    elif spec.get("dexterous_hand"):
+        dh_sides = [str(s) for s in spec["dexterous_hand"].get("sides", ["right"])]
+        hand_det_mask = np.array(
+            [
+                any((f.left_hand if sd == "left" else f.right_hand).detected for sd in dh_sides)
+                for f in frames
+            ],
+            dtype=bool,
+        )
+        feasible_mask &= hand_det_mask
+    feasible_pct = float(np.mean(feasible_mask) * 100.0) if n_frames > 0 else 0.0
+
+    if arm_err_list:
+        ik_score = float(np.clip(1.0 - mean_fk_mm / 150.0, 0.0, 1.0))
+        overall_feasibility = round(
+            0.40 * ik_score + 0.25 * (limit_pct / 100.0) + 0.20 * smooth_score + 0.15 * (table_pct / 100.0),
+            4,
+        )
+    elif spec.get("dexterous_hand"):
+        det_score = feasible_pct / 100.0
+        overall_feasibility = round(
+            0.45 * det_score + 0.30 * (limit_pct / 100.0) + 0.25 * smooth_score,
+            4,
+        )
+    else:
+        overall_feasibility = round(
+            0.40 + 0.30 * (limit_pct / 100.0) + 0.30 * smooth_score,
+            4,
+        )
 
     seg_feas: list[dict[str, Any]] = []
     for seg in segments:
@@ -734,9 +787,11 @@ def retarget_embodiment_from_yaml(
             "table_clearance_pct": round(table_pct, 2),
             "bimanual_clearance_pct": round(bimanual_ok_pct, 2),
             "smoothness_score": round(smooth_score, 4),
+            "feasible_frame_pct": round(feasible_pct, 2),
             "overall_feasibility": overall_feasibility,
         },
         segment_feasibility=seg_feas,
+        feasible_mask=feasible_mask,
     )
 
 

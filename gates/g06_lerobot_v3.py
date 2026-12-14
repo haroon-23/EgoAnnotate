@@ -92,15 +92,20 @@ def main() -> int:
         if max_ts_err > (0.55 / fps):
             failures.append(f"Timestamp drift {max_ts_err:.5f}s exceeds 0.55/fps ({0.55/fps:.5f}s)")
 
-    # 4. Video packet count == parquet frame count
+    # 4. Video packet count == parquet frame count (strictly verified per camera stream)
     mp4_files = sorted((lr_dir / "videos").rglob("*.mp4")) if (lr_dir / "videos").exists() else []
     if not mp4_files:
         failures.append(f"No video files found under {lr_dir / 'videos'}")
     else:
-        pkt_total = sum(_ffprobe_packet_count(m) for m in mp4_files)
-        print(f"  Video files={len(mp4_files)}, total ffprobe video packets={pkt_total}, parquet rows={total_rows}")
-        if pkt_total != total_rows:
-            failures.append(f"Video packet count ({pkt_total}) != Parquet row count ({total_rows})")
+        pkts_by_cam: dict[str, int] = {}
+        for m in mp4_files:
+            rel_parts = m.relative_to(lr_dir / "videos").parts
+            cam_k = rel_parts[0] if len(rel_parts) >= 2 else "default"
+            pkts_by_cam[cam_k] = pkts_by_cam.get(cam_k, 0) + _ffprobe_packet_count(m)
+        print(f"  Video files={len(mp4_files)}, cameras={sorted(pkts_by_cam.keys())}, packets_by_cam={pkts_by_cam}, parquet rows={total_rows}")
+        for cam_k, pkt_cam in sorted(pkts_by_cam.items()):
+            if pkt_cam != total_rows:
+                failures.append(f"Video packet count for `{cam_k}` ({pkt_cam}) != Parquet row count ({total_rows})")
 
     # 5. Load via LeRobotDataset and pull 1 DataLoader batch
     dataloader_ok = False

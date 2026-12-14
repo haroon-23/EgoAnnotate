@@ -38,21 +38,37 @@ def is_constrained_vram_gpu(device: str) -> bool:
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    text = str(raw_text).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw_text).strip(), flags=re.IGNORECASE | re.DOTALL).strip()
     if not text:
         return {}
     try:
         parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
-        m = _JSON_BLOCK_RE.search(text)
-        if not m:
-            return {}
+        pass
+    m = _JSON_BLOCK_RE.search(text)
+    if m:
         try:
             parsed = json.loads(m.group(0))
-            return parsed if isinstance(parsed, dict) else {}
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError:
-            return {}
+            pass
+    recovered: dict[str, Any] = {}
+    for key in ("task_goal", "environment_tag", "domain_taxonomy"):
+        km = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
+        if km:
+            recovered[key] = km.group(1).strip()
+    lbl_matches = re.findall(r'"label"\s*:\s*"([^"]+)"', text)
+    if lbl_matches:
+        role_matches = re.findall(r'"role"\s*:\s*"([^"]+)"', text)
+        objs = []
+        for idx, lbl in enumerate(lbl_matches):
+            role = role_matches[idx] if idx < len(role_matches) else "workpiece"
+            objs.append({"label": lbl.strip().lower(), "role": role.strip().lower()})
+        recovered["objects"] = objs
+    return recovered
 
 
 def _encode_bgr_jpeg_b64(bgr: np.ndarray, max_dim: int = 768, quality: int = 85) -> str:
@@ -214,7 +230,13 @@ class MoGe2MetricDepthGPU:
             try:
                 for bgr in frames_bgr:
                     h, w = bgr.shape[:2]
-                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                    sc_d = min(1.0, 768.0 / max(float(max(h, w)), 1.0))
+                    bgr_in = (
+                        cv2.resize(bgr, (max(32, round(w * sc_d)), max(32, round(h * sc_d))), interpolation=cv2.INTER_AREA)
+                        if sc_d < 0.99
+                        else bgr
+                    )
+                    rgb = cv2.cvtColor(bgr_in, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
                     inp = (
                         torch.from_numpy(rgb)
                         .permute(2, 0, 1)
@@ -682,15 +704,26 @@ class Qwen3VLFastAnnotator:
         """Pass 1: Discover active tools, workpieces (0..1000 boxes), domain, and EHS metadata."""
         sample = keyframes_bgr[:4]
         prompt = (
-            "Analyze these first-person manipulation frames and return ONLY valid JSON with keys: "
+            "Analyze these first-person manipulation frames and return ONLY compact valid JSON with keys: "
             '{"task_goal": str, "environment_tag": str, "domain_taxonomy": str, '
             '"operator_ehs_metadata": {"gloves_worn": bool, "ppe_visible": [str], "hazards": [str]}, '
-            '"objects": [{"label": str, "role": "tool|workpiece|container|target_object", '
-            '"bbox_1000": [x1, y1, x2, y2]}]}. '
+            '"objects": [{"label": str, "role": "tool|workpiece|container|target_object"}]}. '
+            "List 2 to 5 concrete foreground tools/objects being handled. Use snake_case for tags. "
             "Never mention a robot or camera in task_goal."
         )
-        raw = self.generate(sample, prompt, max_new_tokens=280)
+        raw = self.generate(sample, prompt, max_new_tokens=360)
         parsed = _extract_json_object(raw)
+        if not parsed.get("objects"):
+            retry_prompt = (
+                'Return ONLY JSON: {"task_goal": "short action goal", '
+                '"objects": [{"label": "object name", "role": "tool|workpiece|container"}]}. '
+                "List the main objects the hands touch."
+            )
+            retry_parsed = _extract_json_object(self.generate(sample[:2], retry_prompt, max_new_tokens=160))
+            if retry_parsed.get("objects"):
+                parsed["objects"] = retry_parsed["objects"]
+            if not parsed.get("task_goal") and retry_parsed.get("task_goal"):
+                parsed["task_goal"] = retry_parsed["task_goal"]
         objects_raw = parsed.get("objects", [])
         clean_objs: list[dict[str, Any]] = []
         if isinstance(objects_raw, list):
@@ -711,10 +744,12 @@ class Qwen3VLFastAnnotator:
                 )
                 clean_objs.append({"label": lbl, "role": role, "bbox_1000": clean_box})
         task_goal = sanitize_vla_caption(str(parsed.get("task_goal", "")), "manipulate")
+        env_tag = re.sub(r"[^a-z0-9]+", "_", str(parsed.get("environment_tag", "industrial_workspace")).strip().lower()).strip("_") or "industrial_workspace"
+        dom_tax = re.sub(r"[^a-z0-9]+", "_", str(parsed.get("domain_taxonomy", "industrial_manipulation")).strip().lower()).strip("_") or "industrial_manipulation"
         return {
             "task_goal": task_goal,
-            "environment_tag": str(parsed.get("environment_tag", "industrial_workspace")).strip(),
-            "domain_taxonomy": str(parsed.get("domain_taxonomy", "industrial_manipulation")).strip(),
+            "environment_tag": env_tag,
+            "domain_taxonomy": dom_tax,
             "operator_ehs_metadata": (
                 parsed.get("operator_ehs_metadata", {})
                 if isinstance(parsed.get("operator_ehs_metadata"), dict)
@@ -745,6 +780,7 @@ class Qwen3VLFastAnnotator:
     weights_license="MIT",
     requires_gpu=True,
     notes="MoGe-2 metric depth, surface normals, validity mask, and normalized camera intrinsics.",
+    license_url="https://github.com/microsoft/MoGe/blob/main/LICENSE",
 )
 def build_moge2_mit(model_id: str = "Ruicheng/moge-2-vitb-normal") -> dict[str, str]:
     return {"model_id": model_id, "license": "MIT", "runtime": "torch_cuda"}
@@ -757,6 +793,7 @@ def build_moge2_mit(model_id: str = "Ruicheng/moge-2-vitb-normal") -> dict[str, 
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="Depth Anything 3 Metric-Large (Apache-2.0) monocular metric depth estimator.",
+    license_url="https://huggingface.co/depth-anything/DA3METRIC-LARGE",
 )
 def build_da3_metric_large_apache(model_id: str = "depth-anything/DA3METRIC-LARGE") -> dict[str, str]:
     return {"model_id": model_id, "license": "Apache-2.0", "runtime": "torch_cuda"}

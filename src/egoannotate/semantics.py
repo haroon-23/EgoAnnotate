@@ -194,6 +194,7 @@ def annotate_semantics_grounded(
     weights_license="N/A",
     requires_gpu=False,
     notes="CPU-fast deterministic geometrically grounded hierarchical annotator (zero paid APIs).",
+    license_url="https://www.apache.org/licenses/LICENSE-2.0",
 )
 def build_geometric_grounded_vlm() -> Any:
     return annotate_semantics_grounded
@@ -206,6 +207,7 @@ def build_geometric_grounded_vlm() -> Any:
     weights_license="Apache-2.0",
     requires_gpu=False,
     notes="Local open-source HuggingFaceTB/SmolVLM2-2.2B-Instruct (Apache-2.0, zero paid APIs).",
+    license_url="https://huggingface.co/HuggingFaceTB/SmolVLM2-2.2B-Instruct",
 )
 def build_smolvlm2_local(model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct") -> dict[str, str]:
     return {"model_id": model_id, "license": "Apache-2.0", "runtime": "transformers_local"}
@@ -218,6 +220,7 @@ def build_smolvlm2_local(model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct")
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="Local GPU production Qwen/Qwen2.5-VL-7B-Instruct (Apache-2.0, zero paid APIs).",
+    license_url="https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct/blob/main/LICENSE",
 )
 def build_qwen25_vl_local(model_id: str = "Qwen/Qwen2.5-VL-7B-Instruct") -> dict[str, str]:
     return {"model_id": model_id, "license": "Apache-2.0", "runtime": "transformers_local_cuda"}
@@ -230,6 +233,7 @@ def build_qwen25_vl_local(model_id: str = "Qwen/Qwen2.5-VL-7B-Instruct") -> dict
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="Local GPU Qwen/Qwen3-VL-4B-Instruct (Apache-2.0) for whole-video 3-level VLA annotation & grounding.",
+    license_url="https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct",
 )
 def build_qwen3_vl_local(model_id: str = "Qwen/Qwen3-VL-4B-Instruct") -> dict[str, str]:
     return {"model_id": model_id, "license": "Apache-2.0", "runtime": "transformers_local_cuda"}
@@ -242,6 +246,7 @@ def build_qwen3_vl_local(model_id: str = "Qwen/Qwen3-VL-4B-Instruct") -> dict[st
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="Self-hosted vLLM OpenAI-compatible Qwen3-VL server with continuous batching & prefix caching.",
+    license_url="https://github.com/vllm-project/vllm/blob/main/LICENSE",
 )
 def build_qwen3_vl_vllm(model_id: str = "Qwen/Qwen3-VL-4B-Instruct") -> dict[str, str]:
     return {"model_id": model_id, "license": "Apache-2.0", "runtime": "vllm_self_hosted"}

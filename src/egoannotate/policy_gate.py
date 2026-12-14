@@ -12,7 +12,39 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from src.egoannotate.groot_bridge import validate_groot_modality_json
 from src.egoannotate.policy_train_v3 import run_policy_training_smoke
+from src.egoannotate.video_io import probe_packet_pts_jitter
+
+
+def _check_mp4_visual_integrity(mp4_path: Path, sample_count: int = 8) -> dict[str, Any]:
+    """Decode evenly spaced frames from an exported MP4 to catch black/corrupt or frozen streams."""
+    import cv2
+
+    cap = cv2.VideoCapture(str(mp4_path))
+    if not cap.isOpened():
+        return {"readable": False, "sampled": 0, "black_frames": 0, "frozen_stream": False}
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    idxs = np.linspace(0, max(total - 1, 0), min(max(total, 1), sample_count), dtype=int)
+    grays: list[np.ndarray] = []
+    black = 0
+    try:
+        for fi in sorted(set(int(x) for x in idxs)):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            g = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA)
+            if float(np.mean(g)) < 2.0 and float(np.std(g)) < 1.5:
+                black += 1
+            grays.append(g)
+    finally:
+        cap.release()
+    frozen = False
+    if len(grays) >= 4:
+        diffs = [float(np.mean(np.abs(grays[i].astype(np.float32) - grays[i - 1].astype(np.float32)))) for i in range(1, len(grays))]
+        frozen = bool(max(diffs) < 0.05)
+    return {"readable": len(grays) > 0, "sampled": len(grays), "black_frames": black, "frozen_stream": frozen}
 
 
 
@@ -159,19 +191,43 @@ def validate_lerobot_v3_dataset(
         errors.append(f"non_finite_values:{sorted(set(nan_columns))}")
 
     video_files = sorted((root / "videos").rglob("*.mp4"))
-    total_video_frames = 0
+    frames_by_camera: dict[str, int] = {}
+    files_by_camera: dict[str, int] = {}
     audio_detected = False
+    max_mp4_pts_jitter = 0.0
+    mp4_monotonic_all = True
+    visual_black_frames = 0
+    visual_unreadable = 0
     for vf in video_files:
+        rel_parts = vf.relative_to(root / "videos").parts
+        cam_key = rel_parts[0] if len(rel_parts) >= 2 else "default"
+        files_by_camera[cam_key] = files_by_camera.get(cam_key, 0) + 1
         probe = _probe_mp4_stream(vf)
         if probe["has_audio"]:
             audio_detected = True
         if probe["nb_frames"] is not None:
-            total_video_frames += int(probe["nb_frames"])
+            frames_by_camera[cam_key] = frames_by_camera.get(cam_key, 0) + int(probe["nb_frames"])
+        pts_info = probe_packet_pts_jitter(vf, max_packets=300)
+        if pts_info.get("available"):
+            max_mp4_pts_jitter = max(max_mp4_pts_jitter, float(pts_info.get("max_jitter_s", 0.0)))
+            if not bool(pts_info.get("monotonic", True)):
+                mp4_monotonic_all = False
+                errors.append(f"non_monotonic_mp4_packet_pts:{vf.name}")
+        vis = _check_mp4_visual_integrity(vf, sample_count=6)
+        if not vis["readable"]:
+            visual_unreadable += 1
+            errors.append(f"unreadable_mp4_frames:{vf.name}")
+        visual_black_frames += int(vis["black_frames"])
+        if vis["sampled"] > 0 and vis["black_frames"] == vis["sampled"]:
+            errors.append(f"all_black_video_stream:{vf.name}")
 
     if audio_detected:
         errors.append("audio_stream_present_in_sanitized_mp4")
-    if video_files and total_video_frames > 0 and abs(total_video_frames - total_rows) > max(3, len(video_files) * 2):
-        errors.append(f"video_parquet_frame_mismatch:video={total_video_frames},parquet={total_rows}")
+    primary_cam = "observation.images.ego" if "observation.images.ego" in frames_by_camera else (next(iter(sorted(frames_by_camera)), ""))
+    total_video_frames = int(frames_by_camera.get(primary_cam, 0)) if primary_cam else 0
+    for cam_k, cam_fr in sorted(frames_by_camera.items()):
+        if cam_fr > 0 and abs(cam_fr - total_rows) > max(3, files_by_camera.get(cam_k, 1) * 2):
+            errors.append(f"video_parquet_frame_mismatch:{cam_k}:video={cam_fr},parquet={total_rows}")
 
     smoke_report: dict[str, Any] | None = None
     if run_smoke_train and total_rows >= 10:
@@ -179,13 +235,23 @@ def validate_lerobot_v3_dataset(
         if not smoke_report.get("finite_predictions", False):
             errors.append("policy_smoke_non_finite_predictions")
 
+    groot_mod = validate_groot_modality_json(root) if (meta_dir / "modality.json").exists() else None
+    if groot_mod is not None and not groot_mod["passed"]:
+        errors.extend(f"groot_modality:{e}" for e in groot_mod["errors"])
+
     return {
         "passed": len(errors) == 0,
         "errors": errors,
         "total_rows": total_rows,
         "total_video_frames": total_video_frames,
         "max_timestamp_jitter_s": round(max_ts_jitter, 8),
+        "max_mp4_packet_pts_jitter_s": round(max_mp4_pts_jitter, 6),
+        "mp4_packet_monotonic": mp4_monotonic_all,
+        "visual_black_frames_sampled": visual_black_frames,
+        "visual_unreadable_videos": visual_unreadable,
         "max_action_state_fd_err": round(max_fd_err, 6),
         "audio_stripped": not audio_detected,
+        "groot_modality_validation": groot_mod,
+        "has_relative_stats": (meta_dir / "relative_stats.json").exists(),
         "policy_smoke": smoke_report,
     }

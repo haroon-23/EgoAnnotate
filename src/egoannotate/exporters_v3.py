@@ -30,15 +30,26 @@ _MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 
 def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
-    """Pack 30D state, 30D delta action, 16D canonical SE(3) delta, 18D tactile, 7D cam pose & masks."""
+    """Pack 30D world & ego_gravity states, 30D delta action, 16D/18D SE(3) chunks, 18D tactile, 7D cam pose & activity masks."""
+    import math as _math
+    from scipy.spatial.transform import Rotation as _Rot
+
     n = len(ir.frames)
     state = np.zeros((n, 30), dtype=np.float32)
+    state_ego_gravity = np.zeros((n, 30), dtype=np.float32)
     canonical_delta = np.zeros((n, 16), dtype=np.float32)
     tactile = np.zeros((n, 18), dtype=np.float32)
     cam_pose = np.zeros((n, 7), dtype=np.float32)
     hand_valid = np.zeros((n, 2), dtype=np.int64)
     proprio_valid = np.zeros(n, dtype=np.bool_)
+    is_manip_active = np.zeros(n, dtype=np.bool_)
     timestamps = np.zeros(n, dtype=np.float64)
+
+    active_seg_frames: set[int] = set()
+    for seg in ir.segments:
+        if str(seg.verb).lower() != "idle" and str(seg.manipulation_phase).lower() != "idle":
+            for fi_s in range(max(0, seg.start_frame), min(n, seg.end_frame + 1)):
+                active_seg_frames.add(fi_s)
 
     for i, fr in enumerate(ir.frames):
         timestamps[i] = float(fr.timestamp_s)
@@ -59,6 +70,32 @@ def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
         state[i, 18:24] = rh.wrist_rot6d_world
         state[i, 24:29] = rh.finger_curls_5d
         state[i, 29] = rh.gripper_aperture_m
+
+        # True head-yaw-decoupled, gravity-aligned ego frame (invariant to camera walking/panning)
+        r_wc = _Rot.from_quat(fr.camera_pose.quat_xyzw_world).as_matrix()
+        fwd_w = r_wc @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        yaw = _math.atan2(float(fwd_w[1]), float(fwd_w[0])) if _math.hypot(float(fwd_w[0]), float(fwd_w[1])) > 1e-5 else 0.0
+        r_ego_w = _Rot.from_euler("z", -yaw).as_matrix()
+        t_wc = np.asarray(fr.camera_pose.pos_world_m, dtype=np.float64)
+        for off, hd in ((0, lh), (15, rh)):
+            if not hd.detected:
+                continue
+            p_ego = r_ego_w @ (np.asarray(hd.wrist_pos_world_m, dtype=np.float64) - t_wc)
+            c1 = r_ego_w @ np.asarray(hd.wrist_rot6d_world[:3], dtype=np.float64)
+            c2 = r_ego_w @ np.asarray(hd.wrist_rot6d_world[3:6], dtype=np.float64)
+            state_ego_gravity[i, off : off + 3] = p_ego.astype(np.float32)
+            state_ego_gravity[i, off + 3 : off + 6] = c1.astype(np.float32)
+            state_ego_gravity[i, off + 6 : off + 9] = c2.astype(np.float32)
+            state_ego_gravity[i, off + 9 : off + 14] = hd.finger_curls_5d
+            state_ego_gravity[i, off + 14] = hd.gripper_aperture_m
+
+        spd_l = float(np.linalg.norm(lh.wrist_vel_world_mps)) if lh.detected else 0.0
+        spd_r = float(np.linalg.norm(rh.wrist_vel_world_mps)) if rh.detected else 0.0
+        is_manip_active[i] = bool(
+            (i in active_seg_frames)
+            or (max(spd_l, spd_r) >= 0.04)
+            or (max(float(fr.tactile_left.contact_prob), float(fr.tactile_right.contact_prob)) >= 0.35)
+        )
 
         if len(fr.canonical_delta_action) == 16:
             canonical_delta[i] = np.asarray(fr.canonical_delta_action, dtype=np.float32)
@@ -82,6 +119,7 @@ def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
 
     return {
         "observation.state": state,
+        "observation.state_ego_gravity": state_ego_gravity,
         "action": action,
         "action.canonical_delta": canonical_delta,
         "action.chunk_relative_se3": chunk_rel_se3,
@@ -89,19 +127,26 @@ def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
         "observation.camera_pose_world": cam_pose,
         "observation.hand_valid": hand_valid,
         "observation.proprio_valid": proprio_valid,
+        "observation.is_manipulation_active": is_manip_active,
         "timestamp": timestamps,
     }
 
 
 def _array_stats(arr: np.ndarray) -> dict[str, Any]:
     if arr.size == 0:
-        return {"min": [], "max": [], "mean": [], "std": [], "count": [0]}
-    f = arr.astype(np.float64)
+        return {"min": [], "max": [], "mean": [], "std": [], "q01": [], "q99": [], "count": [0]}
+    f = np.asarray(arr, dtype=np.float64)
+    if f.ndim == 1:
+        f = f[:, None]
+    q01 = np.percentile(f, 1, axis=0)
+    q99 = np.percentile(f, 99, axis=0)
     return {
         "min": [round(float(v), 6) for v in np.min(f, axis=0)],
         "max": [round(float(v), 6) for v in np.max(f, axis=0)],
         "mean": [round(float(v), 6) for v in np.mean(f, axis=0)],
         "std": [round(float(v), 6) for v in np.std(f, axis=0)],
+        "q01": [round(float(v), 6) for v in q01],
+        "q99": [round(float(v), 6) for v in q99],
         "count": [int(f.shape[0])],
     }
 
@@ -127,15 +172,14 @@ def export_lerobot_v3(
 
     seg_lookup = np.zeros(n, dtype=np.int64)
     subtask_lookup = np.zeros(n, dtype=np.int64)
-    tasks_list = [{"task_index": 0, "task": ir.language.task_goal}]
+    task_to_idx: dict[str, int] = {str(ir.language.task_goal): 0}
+    tasks_list = [{"task_index": 0, "task": str(ir.language.task_goal)}]
     for seg in ir.segments:
-        t_idx = len(tasks_list)
-        tasks_list.append(
-            {
-                "task_index": t_idx,
-                "task": seg.semantic_description or ir.language.task_goal,
-            }
-        )
+        t_txt = str(seg.semantic_description or ir.language.task_goal)
+        if t_txt not in task_to_idx:
+            task_to_idx[t_txt] = len(tasks_list)
+            tasks_list.append({"task_index": task_to_idx[t_txt], "task": t_txt})
+        t_idx = task_to_idx[t_txt]
         s0 = max(0, seg.start_frame)
         s1 = min(n - 1, seg.end_frame)
         if s1 >= s0:
@@ -171,6 +215,10 @@ def export_lerobot_v3(
             arrays["observation.state"].tolist(),
             type=pa.list_(pa.float32()),
         ),
+        "observation.state_ego_gravity": pa.array(
+            arrays["observation.state_ego_gravity"].tolist(),
+            type=pa.list_(pa.float32()),
+        ),
         "action": pa.array(
             arrays["action"].tolist(),
             type=pa.list_(pa.float32()),
@@ -197,6 +245,10 @@ def export_lerobot_v3(
         ),
         "observation.proprio_valid": pa.array(
             arrays["observation.proprio_valid"].tolist(),
+            type=pa.bool_(),
+        ),
+        "observation.is_manipulation_active": pa.array(
+            arrays["observation.is_manipulation_active"].tolist(),
             type=pa.bool_(),
         ),
         "timestamp": pa.array(arrays["timestamp"], type=pa.float64()),
@@ -232,9 +284,21 @@ def export_lerobot_v3(
                 "names": list(emb_traj.joint_names),
                 "units": "rad_or_m_target",
             }
+            f_key = f"retargeted.{emb_name}.feasible"
+            f_arr = (
+                np.asarray(emb_traj.feasible_mask, dtype=bool)
+                if (emb_traj.feasible_mask is not None and len(emb_traj.feasible_mask) == n)
+                else np.all(np.isfinite(emb_traj.qpos), axis=1)
+            )
+            cols[f_key] = pa.array(f_arr.tolist(), type=pa.bool_())
+            retargeted_features[f_key] = {
+                "dtype": "bool",
+                "shape": [1],
+                "description": "Per-frame kinematic feasibility mask (finite, within limits/velocity/table/FK tolerance).",
+            }
 
     parquet_path = data_dir / "file-000.parquet"
-    pq.write_table(pa.table(cols), parquet_path)
+    pq.write_table(pa.table(cols), parquet_path, compression="zstd")
 
     mp4_path = vid_dir / "file-000.mp4"
     privacy_report = export_sanitized_mp4(
@@ -245,6 +309,34 @@ def export_lerobot_v3(
         target_fps=(ir.video.processing_fps if cfg.runtime.normalize_fps_cfr else None),
         expected_frames=n if n > 0 else None,
     )
+    # Auto-discover synchronized multi-camera sidecars (stereo right, wrist cams, overhead)
+    extra_video_keys: dict[str, Path] = {}
+    extra_video_hw: dict[str, tuple[int, int]] = {}
+    for cam_suffix in ("ego_right", "wrist_left", "wrist_right", "overhead"):
+        for cand in (
+            src_video.parent / f"{src_video.stem}.{cam_suffix}.mp4",
+            src_video.parent / f"{src_video.stem}_{cam_suffix}.mp4",
+        ):
+            if cand.exists() and cand.resolve() != src_video.resolve():
+                vkey = f"observation.images.{cam_suffix}"
+                ex_dir = lr_root / "videos" / vkey / "chunk-000"
+                ex_dir.mkdir(parents=True, exist_ok=True)
+                ex_mp4 = ex_dir / "file-000.mp4"
+                export_sanitized_mp4(
+                    src_video=cand,
+                    dst_video=ex_mp4,
+                    cfg=cfg.privacy,
+                    crf=cfg.export.video_crf,
+                    target_fps=(ir.video.processing_fps if cfg.runtime.normalize_fps_cfr else None),
+                    expected_frames=n if n > 0 else None,
+                )
+                extra_video_keys[vkey] = ex_mp4
+                cap_ex = cv2.VideoCapture(str(ex_mp4))
+                ew = int(cap_ex.get(cv2.CAP_PROP_FRAME_WIDTH) or ir.video.width)
+                eh = int(cap_ex.get(cv2.CAP_PROP_FRAME_HEIGHT) or ir.video.height)
+                cap_ex.release()
+                extra_video_hw[vkey] = (max(2, eh - (eh % 2)), max(2, ew - (ew % 2)))
+                break
 
     features_meta: dict[str, Any] = {
         "observation.images.ego": {
@@ -257,12 +349,29 @@ def export_lerobot_v3(
                 "has_audio": False,
             },
         },
+        **{
+            vk: {
+                "dtype": "video",
+                "shape": [extra_video_hw.get(vk, (max(2, ir.video.height - (ir.video.height % 2)), max(2, ir.video.width - (ir.video.width % 2))))[0],
+                          extra_video_hw.get(vk, (max(2, ir.video.height - (ir.video.height % 2)), max(2, ir.video.width - (ir.video.width % 2))))[1], 3],
+                "names": ["height", "width", "channel"],
+                "info": {"video.fps": ir.video.processing_fps, "video.codec": "h264", "has_audio": False},
+            }
+            for vk in sorted(extra_video_keys.keys())
+        },
         "observation.state": {
             "dtype": "float32",
             "shape": [30],
             "names": list(STATE_30_NAMES),
             "units": "meters_rot6d_unitless",
             "coordinate_frame": "world_z_up",
+        },
+        "observation.state_ego_gravity": {
+            "dtype": "float32",
+            "shape": [30],
+            "names": list(STATE_30_NAMES),
+            "units": "meters_rot6d_unitless",
+            "coordinate_frame": "ego_gravity_z_up_head_yaw_decoupled",
         },
         "action": {
             "dtype": "float32",
@@ -290,6 +399,12 @@ def export_lerobot_v3(
             "dtype": "float32",
             "shape": [18],
             "source": ir.frames[0].tactile_right.source if ir.frames else "derived_rgb_proxy",
+            "is_hardware_sensor": bool(ir.frames and ir.frames[0].tactile_right.source == "hardware_sensor"),
+            "warning": (
+                ""
+                if (ir.frames and ir.frames[0].tactile_right.source == "hardware_sensor")
+                else "Derived RGB visual-kinematic proxy (normalized [0,1], NOT physical Newtons)."
+            ),
         },
         "observation.camera_pose_world": {
             "dtype": "float32",
@@ -299,6 +414,7 @@ def export_lerobot_v3(
         },
         "observation.hand_valid": {"dtype": "int64", "shape": [2]},
         "observation.proprio_valid": {"dtype": "bool", "shape": [1]},
+        "observation.is_manipulation_active": {"dtype": "bool", "shape": [1]},
         "timestamp": {"dtype": "float64", "shape": [1], "units": "seconds"},
         "frame_index": {"dtype": "int64", "shape": [1]},
         "episode_index": {"dtype": "int64", "shape": [1]},
@@ -317,6 +433,7 @@ def export_lerobot_v3(
         "total_frames": n,
         "total_tasks": len(tasks_list),
         "total_subtasks": len(subtasks_rows),
+        "total_chunks": 1,
         "fps": ir.video.processing_fps,
         "chunks_size": 1000,
         "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
@@ -328,6 +445,7 @@ def export_lerobot_v3(
 
     stats_json = {
         "observation.state": _array_stats(arrays["observation.state"]),
+        "observation.state_ego_gravity": _array_stats(arrays["observation.state_ego_gravity"]),
         "action": _array_stats(arrays["action"]),
         "action.canonical_delta": _array_stats(arrays["action.canonical_delta"]),
         "action.chunk_relative_se3": _array_stats(arrays["action.chunk_relative_se3"]),
@@ -338,6 +456,12 @@ def export_lerobot_v3(
         if emb_traj.qpos.ndim == 2 and emb_traj.qpos.shape[0] == n and emb_traj.qpos.shape[1] > 0:
             stats_json[f"retargeted.{emb_name}.qpos"] = _array_stats(emb_traj.qpos.astype(np.float32))
             stats_json[f"retargeted.{emb_name}.action"] = _array_stats(emb_traj.actions.astype(np.float32))
+            f_arr_s = (
+                np.asarray(emb_traj.feasible_mask, dtype=np.float32)
+                if (emb_traj.feasible_mask is not None and len(emb_traj.feasible_mask) == n)
+                else np.all(np.isfinite(emb_traj.qpos), axis=1).astype(np.float32)
+            )
+            stats_json[f"retargeted.{emb_name}.feasible"] = _array_stats(f_arr_s)
     (meta_dir / "stats.json").write_text(json.dumps(stats_json, indent=2), encoding="utf-8")
 
     (meta_dir / "tasks.jsonl").unlink(missing_ok=True)
@@ -387,6 +511,16 @@ def export_lerobot_v3(
                 "videos/observation.images.ego/to_timestamp": pa.array(
                     [round(float(n) / max(float(ir.video.processing_fps), 1e-6), 6)], type=pa.float64()
                 ),
+                **{
+                    k_col: v_arr
+                    for vk in sorted(extra_video_keys.keys())
+                    for k_col, v_arr in (
+                        (f"videos/{vk}/chunk_index", pa.array([0], type=pa.int64())),
+                        (f"videos/{vk}/file_index", pa.array([0], type=pa.int64())),
+                        (f"videos/{vk}/from_timestamp", pa.array([0.0], type=pa.float64())),
+                        (f"videos/{vk}/to_timestamp", pa.array([round(float(n) / max(float(ir.video.processing_fps), 1e-6), 6)], type=pa.float64())),
+                    )
+                },
                 "robot_readiness_score": pa.array(
                     [float(ir.quality.robot_readiness_score)], type=pa.float32()
                 ),
@@ -422,6 +556,22 @@ def export_lerobot_v3(
                     "end": 16,
                     "absolute": False,
                 },
+                "chunk_relative_se3": {
+                    "original_key": "action.chunk_relative_se3",
+                    "start": 0,
+                    "end": 18,
+                    "absolute": False,
+                },
+                **{
+                    f"retargeted_{emb_name}": {
+                        "original_key": f"retargeted.{emb_name}.action",
+                        "start": 0,
+                        "end": int(emb_traj.actions.shape[1]),
+                        "absolute": False,
+                    }
+                    for emb_name, emb_traj in sorted(retargeted.items())
+                    if emb_traj.actions.ndim == 2 and emb_traj.actions.shape[1] > 0
+                },
             },
             "tactile": {
                 "left_hand_9d": {
@@ -435,13 +585,19 @@ def export_lerobot_v3(
                     "source": ir.frames[0].tactile_right.source if ir.frames else "derived_rgb_proxy",
                 },
             },
-            "video": {"ego_view": {"original_key": "observation.images.ego"}},
+            "video": {
+                "ego_view": {"original_key": "observation.images.ego"},
+                **{vk.split(".")[-1]: {"original_key": vk} for vk in sorted(extra_video_keys.keys())},
+            },
             "annotation": {
                 "human.action.task_description": {"original_key": "task_index"},
                 "human.action.subtask_description": {"original_key": "subtask_index"},
             },
         }
         (meta_dir / "modality.json").write_text(json.dumps(modality_json, indent=2), encoding="utf-8")
+
+    from src.egoannotate.groot_bridge import write_relative_stats_json
+    write_relative_stats_json(lr_root, horizon=16)
 
     return {
         "root": str(lr_root),
@@ -616,6 +772,8 @@ def export_canonical_hdf5(
             ge.attrs["metrics_json"] = json.dumps(traj.metrics)
             ge.create_dataset("qpos", data=np.asarray(traj.qpos, dtype=np.float32), compression="gzip", compression_opts=6, shuffle=True)
             ge.create_dataset("actions", data=np.asarray(traj.actions, dtype=np.float32), compression="gzip", compression_opts=6, shuffle=True)
+            if traj.feasible_mask is not None:
+                ge.create_dataset("feasible", data=np.asarray(traj.feasible_mask, dtype=bool), compression="gzip", compression_opts=6)
             ge.create_dataset(
                 "fk_pos_error_mm",
                 data=np.asarray(traj.fk_pos_error_mm, dtype=np.float32),
@@ -682,72 +840,57 @@ def _mcap_record(opcode: int, body: bytes) -> bytes:
     return struct.pack("<BQ", opcode, len(body)) + body
 
 
-def export_mcap_ros2(ir: EpisodeIR, out_dir: Path) -> dict[str, Any]:
-    """Export standard MCAP v0 binary container for ROS 2 / Foxglove replay."""
+def export_mcap_ros2(ir: EpisodeIR, out_dir: Path, retargeted: dict[str, EmbodimentTrajectory] | None = None) -> dict[str, Any]:
+    """Export standard MCAP v0 binary container with ROS 2 & Foxglove Studio 3D visualization channels."""
     mcap_path = out_dir / f"{ir.episode_id}.mcap"
-    buf = bytearray()
-    buf.extend(_MCAP_MAGIC)
-
-    # 0x01 Header: profile + library
-    buf.extend(_mcap_record(0x01, _mcap_str("ros2") + _mcap_str("egoannotate-v4")))
-
-    # 0x03 Schema (id=1, JSON schema)
-    schema_bytes = json.dumps(
-        {
-            "type": "object",
-            "properties": {
-                "frame_idx": {"type": "integer"},
-                "camera_pose_world": {"type": "array"},
-                "canonical_delta_action": {"type": "array"},
-                "contact_event_tags": {"type": "array"},
-                "proprio_valid": {"type": "boolean"},
-            },
-        }
-    ).encode("utf-8")
-    schema_body = (
-        struct.pack("<H", 1)
-        + _mcap_str("egoannotate.FrameTelemetry")
-        + _mcap_str("jsonschema")
-        + struct.pack("<I", len(schema_bytes))
-        + schema_bytes
-    )
-    buf.extend(_mcap_record(0x03, schema_body))
-
-    # 0x04 Channel (id=1, schema_id=1, topic=/ego/telemetry)
-    chan_body = (
-        struct.pack("<HH", 1, 1)
-        + _mcap_str("/ego/telemetry")
-        + _mcap_str("json")
-        + struct.pack("<I", 0)
-    )
-    buf.extend(_mcap_record(0x04, chan_body))
-
-    # 0x05 Message records for all frames
+    buf = bytearray(); buf.extend(_MCAP_MAGIC)
+    buf.extend(_mcap_record(0x01, _mcap_str("ros2") + _mcap_str("egoannotate-v4-foxglove")))
+    schemas = [
+        (1, "egoannotate.FrameTelemetry", {"type": "object", "properties": {"frame_idx": {"type": "integer"}, "camera_pose_world": {"type": "array"}}}),
+        (2, "foxglove.FrameTransforms", {"type": "object", "properties": {"transforms": {"type": "array"}}}),
+        (3, "foxglove.SceneUpdate", {"type": "object", "properties": {"entities": {"type": "array"}}}),
+        (4, "sensor_msgs.JointState", {"type": "object", "properties": {"embodiment": {"type": "string"}, "name": {"type": "array"}, "position": {"type": "array"}}}),
+    ]
+    for sid, sname, sdict in schemas:
+        sb = json.dumps(sdict).encode("utf-8")
+        buf.extend(_mcap_record(0x03, struct.pack("<H", sid) + _mcap_str(sname) + _mcap_str("jsonschema") + struct.pack("<I", len(sb)) + sb))
+    channels = [(1, 1, "/ego/telemetry"), (2, 2, "/tf"), (3, 3, "/hands/scene_update")]
+    primary_emb = None
+    if retargeted:
+        for cand in ("franka_panda", "unitree_g1_upper", *sorted(retargeted.keys())):
+            if cand in retargeted and retargeted[cand].qpos.ndim == 2 and retargeted[cand].qpos.shape[0] == len(ir.frames):
+                primary_emb = (cand, retargeted[cand]); channels.append((4, 4, "/robot/joint_states")); break
+    for cid, sid, topic in channels:
+        buf.extend(_mcap_record(0x04, struct.pack("<HH", cid, sid) + _mcap_str(topic) + _mcap_str("json") + struct.pack("<I", 0)))
+    total_records = 0
     for seq, fr in enumerate(ir.frames):
         ts_ns = round(float(fr.timestamp_s) * 1e9)
-        payload = json.dumps(
-            {
-                "frame_idx": fr.frame_idx,
-                "camera_pose_world": fr.camera_pose.pos_world_m + fr.camera_pose.quat_xyzw_world,
-                "left_wrist_world_m": fr.left_hand.wrist_pos_world_m,
-                "right_wrist_world_m": fr.right_hand.wrist_pos_world_m,
-                "canonical_delta_action": fr.canonical_delta_action,
-                "contact_event_tags": fr.contact_event_tags,
-                "proprio_valid": fr.proprio_valid,
-            }
-        ).encode("utf-8")
-        msg_body = struct.pack("<HIQQ", 1, seq, ts_ns, ts_ns) + payload
-        buf.extend(_mcap_record(0x05, msg_body))
-
-    # 0x0F DataEnd (data_section_crc=0)
+        stamp = {"sec": int(ts_ns // 1_000_000_000), "nsec": int(ts_ns % 1_000_000_000)}
+        p1 = json.dumps({"frame_idx": fr.frame_idx, "camera_pose_world": fr.camera_pose.pos_world_m + fr.camera_pose.quat_xyzw_world,
+                         "left_wrist_world_m": fr.left_hand.wrist_pos_world_m, "right_wrist_world_m": fr.right_hand.wrist_pos_world_m,
+                         "canonical_delta_action": fr.canonical_delta_action, "contact_event_tags": fr.contact_event_tags, "proprio_valid": fr.proprio_valid}).encode("utf-8")
+        buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 1, seq, ts_ns, ts_ns) + p1)); total_records += 1
+        cp, cq = fr.camera_pose.pos_world_m, fr.camera_pose.quat_xyzw_world
+        tfs = [{"timestamp": stamp, "parent_frame_id": "world", "child_frame_id": "ego_camera",
+                "translation": {"x": cp[0], "y": cp[1], "z": cp[2]}, "rotation": {"x": cq[0], "y": cq[1], "z": cq[2], "w": cq[3]}}]
+        spheres = []
+        for s_lbl, ho, rgba in (("left_hand", fr.left_hand, {"r": 0.1, "g": 0.8, "b": 1.0, "a": 0.9}), ("right_hand", fr.right_hand, {"r": 1.0, "g": 0.4, "b": 0.2, "a": 0.9})):
+            if ho.detected:
+                hp, hq = ho.wrist_pos_world_m, ho.wrist_quat_xyzw_world
+                tfs.append({"timestamp": stamp, "parent_frame_id": "world", "child_frame_id": s_lbl,
+                            "translation": {"x": hp[0], "y": hp[1], "z": hp[2]}, "rotation": {"x": hq[0], "y": hq[1], "z": hq[2], "w": hq[3]}})
+                spheres.append({"pose": {"position": {"x": hp[0], "y": hp[1], "z": hp[2]}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}, "size": {"x": 0.035, "y": 0.035, "z": 0.035}, "color": rgba})
+        buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 2, seq, ts_ns, ts_ns) + json.dumps({"transforms": tfs}).encode("utf-8"))); total_records += 1
+        buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 3, seq, ts_ns, ts_ns) + json.dumps({"entities": [{"timestamp": stamp, "frame_id": "world", "id": "ego_hands", "spheres": spheres}]}).encode("utf-8"))); total_records += 1
+        if primary_emb is not None:
+            en, et = primary_emb
+            js = json.dumps({"timestamp": stamp, "embodiment": en, "name": list(et.joint_names), "position": [round(float(v), 5) for v in et.qpos[seq]]}).encode("utf-8")
+            buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 4, seq, ts_ns, ts_ns) + js)); total_records += 1
     buf.extend(_mcap_record(0x0F, struct.pack("<I", 0)))
-    # 0x02 Footer (summary_start=0, summary_offset_start=0, summary_crc=0)
     buf.extend(_mcap_record(0x02, struct.pack("<QQI", 0, 0, 0)))
     buf.extend(_MCAP_MAGIC)
-
     mcap_path.write_bytes(bytes(buf))
-    return {"mcap": str(mcap_path), "messages": len(ir.frames), "size_bytes": mcap_path.stat().st_size}
-
+    return {"mcap": str(mcap_path), "messages": len(ir.frames), "total_mcap_records": total_records, "topics": [t for _, _, t in channels], "size_bytes": mcap_path.stat().st_size}
 
 def export_dataset_card(ir: EpisodeIR, out_dir: Path) -> dict[str, Any]:
     """Generate commercial dataset_card.json + Apache-2.0/MIT license audit manifest."""
@@ -780,6 +923,9 @@ def export_dataset_card(ir: EpisodeIR, out_dir: Path) -> dict[str, Any]:
             "is_full_video_processed": ir.video.is_full_video_processed,
         },
         "depth_provenance": ir.scale_provenance.depth_provenance,
+        "backends_executed": ir.provenance.get("backends_executed", {}),
+        "degradations": ir.provenance.get("degradations", []),
+        "coordinate_frames": _build_3frame_ego_summary(ir),
         "scale_provenance": ir.scale_provenance.model_dump(),
         "quality": {
             "robot_readiness_score": ir.quality.robot_readiness_score,
@@ -817,7 +963,23 @@ def export_all_formats(
     if "parquet_json" in cfg.export.formats:
         summary["parquet_json"] = export_parquet_and_json_sidecar(ir, out_dir)
     if "mcap" in cfg.export.formats:
-        summary["mcap"] = export_mcap_ros2(ir, out_dir)
+        summary["mcap"] = export_mcap_ros2(ir, out_dir, retargeted=retargeted)
     if cfg.export.generate_dataset_card:
         summary["dataset_card"] = export_dataset_card(ir, out_dir)
     return summary
+
+
+def _build_3frame_ego_summary(ir: EpisodeIR) -> dict[str, Any]:
+    """Summarize live 3-frame (camera, head-yaw-decoupled ego_gravity, world) hand coordinates."""
+    from src.egoannotate.geometry_world import compute_ego_gravity_frame_pose
+    ego_pts: list[list[float]] = []
+    for fr in ir.frames:
+        hd = fr.right_hand if fr.right_hand.detected else (fr.left_hand if fr.left_hand.detected else None)
+        if hd is not None:
+            ego_pts.append(compute_ego_gravity_frame_pose(fr.camera_pose, hd)["ego_gravity_frame_m"])
+    return {
+        "frames_exported": ["camera_frame", "ego_gravity_frame", "world_frame"],
+        "ego_gravity_valid_frames": len(ego_pts),
+        "ego_gravity_mean_m": [round(float(x), 4) for x in np.mean(ego_pts, axis=0)] if ego_pts else [0.0, 0.0, 0.0],
+        "table_plane_z_world_m": ir.scale_provenance.table_plane_z_world_m,
+    }
