@@ -48,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Process a complete video end-to-end (frames 0..N-1).")
     p_run.add_argument("video", type=Path)
     p_run.add_argument("--out", type=Path, required=True)
-    p_run.add_argument("--profile", default="auto", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"])
+    p_run.add_argument("--profile", default="auto", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean"])
     p_run.add_argument("--config", type=Path, default=None)
     p_run.add_argument("--tactile", type=Path, default=None, help="Optional hardware tactile CSV/HDF5 stream.")
     p_run.add_argument("--calibration", type=Path, default=None, help="Optional calibrated camera intrinsics YAML.")
@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bgpu.add_argument("input_dir", type=str, help="Local directory/video or cloud URI (s3://, r2://, gs://, file://).")
     p_bgpu.add_argument("--out", type=Path, required=True)
-    p_bgpu.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"])
+    p_bgpu.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean"])
     p_bgpu.add_argument("--max-gpus", type=int, default=None)
     p_bgpu.add_argument("--shard-lerobot", action="store_true")
     p_bgpu.add_argument("--consent-manifest", type=Path, default=None)
@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ray.add_argument("input_dir", type=Path)
     p_ray.add_argument("--out", type=Path, required=True)
-    p_ray.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"])
+    p_ray.add_argument("--profile", default="gpu_prod", choices=["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean"])
     p_ray.add_argument("--concurrency", type=int, default=2)
     p_ray.add_argument("--no-shard", action="store_true")
 
@@ -240,6 +240,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         if args.cloud_out:
             sync_directory_to_cloud(args.out, str(args.cloud_out), dry_run=False)
+        failed_eps = [k for k, v in summary.items() if isinstance(v, dict) and "FAILED" in str(v.get("status", "")).upper()]
+        if args.strict_no_fallback and failed_eps:
+            return 1
+        if mp4s and summary and len(failed_eps) >= len(summary):
+            return 1
         return 0
 
     if args.command == "ray-batch":

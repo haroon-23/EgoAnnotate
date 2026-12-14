@@ -265,7 +265,16 @@ class MoGe2MetricDepthGPU:
                     if "normal" in out and out["normal"] is not None:
                         normal_np = out["normal"].detach().float().cpu().numpy().astype(np.float32)
                     else:
-                        normal_np = _compute_normals_from_depth(depth_np, k_px)
+                        dh_d, dw_d = depth_np.shape[:2]
+                        k_depth = np.array(
+                            [
+                                [float(k_norm[0, 0]) * dw_d, 0.0, float(k_norm[0, 2]) * dw_d],
+                                [0.0, float(k_norm[1, 1]) * dh_d, float(k_norm[1, 2]) * dh_d],
+                                [0.0, 0.0, 1.0],
+                            ],
+                            dtype=np.float32,
+                        )
+                        normal_np = _compute_normals_from_depth(depth_np, k_depth)
                     valid_vals = depth_np[mask_np & np.isfinite(depth_np) & (depth_np > 0.05)]
                     med = float(np.median(valid_vals)) if valid_vals.size > 0 else 1.0
                     mean_n = (
@@ -508,6 +517,7 @@ class SAM21MaskPropagatorGPU:
                     )
                 return out_masks
             except (RuntimeError, ValueError, TypeError, AttributeError, IndexError) as exc:
+                self.available = False
                 print(
                     f"[SAM2.1] Fallback to box mask: {type(exc).__name__}: {exc}",
                     flush=True,
@@ -557,6 +567,8 @@ class Qwen3VLFastAnnotator:
         self.dtype = _resolve_torch_dtype(mixed_precision, self.device)
         self.processor: Any | None = None
         self.model: Any | None = None
+        self.generation_successes: int = 0
+        self.generation_errors: int = 0
         self._ephemeral_vram = is_constrained_vram_gpu(self.device)
 
         if self.vllm_base_url is None:
@@ -632,8 +644,12 @@ class Qwen3VLFastAnnotator:
             choices = data.get("choices", [])
             if not choices:
                 return ""
-            return str(choices[0].get("message", {}).get("content", "")).strip()
+            out_vllm = str(choices[0].get("message", {}).get("content", "")).strip()
+            if out_vllm:
+                self.generation_successes += 1
+            return out_vllm
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, OSError):
+            self.generation_errors += 1
             return ""
 
     def _generate_local(
@@ -677,9 +693,12 @@ class Qwen3VLFastAnnotator:
                 skip_special_tokens=True,
             )
             out_txt = str(decoded[0]).strip() if decoded else ""
+            if out_txt:
+                self.generation_successes += 1
             del raw_inputs, inputs, gen_ids
             return out_txt
         except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            self.generation_errors += 1
             print(f"[Qwen3-VL] Generation skipped: {type(exc).__name__}: {exc}", flush=True)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()

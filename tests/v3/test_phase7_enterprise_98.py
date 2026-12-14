@@ -191,3 +191,318 @@ def test_p7_hardening_ego_gravity_zero_mask_multicam_resolution_and_sharded_audi
         "g06_lerobot_v3" in k and (bool(v.get("passed")) or v.get("returncode") == 0 or v.get("status") == "PASS")
         for k, v in gate_entries
     ), f"G06 missing from sharded cert: {gates_obj}"
+
+
+def test_p7_stage2b_mocked_cuda_strict_no_fallback_e2e(tmp_path: Path, monkeypatch) -> None:
+    """Exercise the full Stage 2b CUDA enrichment path under gpu_t4_strict_clean + strict_no_fallback:
+    Qwen3-VL -> Grounding DINO -> Hungarian 3-object tracking -> SAM 2.1 + dense optical flow ->
+    MoGe-2 + 30 Hz interpolated 3D world lifting -> zero degradations -> full G06/G14-G20 audit."""
+    import torch
+    import src.egoannotate.pipeline_v3 as pl_mod
+    import src.egoannotate.gpu_backends as gb_mod
+    import src.egoannotate.gpu_backends_v4 as gb4_mod
+
+    class _FakeQwen:
+        def __init__(self, **kw): pass
+        def discover_scene_and_objects(self, frames):
+            return {
+                "task_goal": "Pick up wrench and bolt near bin.",
+                "environment_tag": "workshop_bench",
+                "domain_taxonomy": "industrial_assembly",
+                "operator_ehs_metadata": {"gloves_worn": False},
+                "objects": [
+                    {"label": "wrench", "role": "tool"},
+                    {"label": "bolt", "role": "workpiece"},
+                    {"label": "bin", "role": "container"},
+                ],
+            }
+        def describe_segment_keyframes(self, frames, verb):
+            return f"{str(verb).capitalize()} the wrench near the bolt."
+        def release_vram(self): pass
+
+    class _FakeDINO:
+        def __init__(self, **kw): pass
+        def detect_batch(self, frames_bgr, batch_size=8):
+            out = []
+            for idx, _ in enumerate(frames_bgr):
+                dx = float(idx * 2)
+                out.append([
+                    {"label": "wrench", "score": 0.93, "bbox_xyxy": [20.0 + dx, 30.0, 90.0 + dx, 110.0]},
+                    {"label": "bolt", "score": 0.87, "bbox_xyxy": [140.0 + dx, 80.0, 185.0 + dx, 130.0]},
+                    {"label": "bin", "score": 0.82, "bbox_xyxy": [220.0, 40.0, 300.0, 150.0]},
+                ])
+            return out
+
+    class _FakeSAM21:
+        def __init__(self, **kw):
+            self.available = True
+        def segment_boxes(self, bgr, boxes):
+            h, w = bgr.shape[:2]
+            m = np.zeros((h, w), dtype=bool)
+            m[30:110, 20:90] = True
+            return [{"mask": m, "area_frac": float(m.mean()), "polygon_norm": [[0.06, 0.12], [0.28, 0.12], [0.28, 0.45], [0.06, 0.45]]}]
+        def compute_mask_iou(self, m_obj, h_mask):
+            return 0.15
+
+    class _FakeMoGe2:
+        def __init__(self, **kw):
+            self.backend_used = "moge2_mit"
+        def infer_batch(self, frames_bgr, batch_size=4):
+            out = []
+            for idx, bgr in enumerate(frames_bgr):
+                h, w = bgr.shape[:2]
+                z = 0.72 + 0.03 * idx
+                out.append({
+                    "depth_m": np.full((h, w), z, dtype=np.float32),
+                    "mean_normal": [0.0, 0.0, 1.0],
+                    "intrinsics_3x3": np.array([[280.0, 0.0, w * 0.5], [0.0, 280.0, h * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+                    "median_depth_m": z,
+                    "is_metric": True,
+                    "backend": "moge2_mit",
+                })
+            return out
+
+    for mod, attr, cls in (
+        (pl_mod, "Qwen3VLFastAnnotator", _FakeQwen),
+        (gb4_mod, "Qwen3VLFastAnnotator", _FakeQwen),
+        (pl_mod, "GroundingDINOGPUDetector", _FakeDINO),
+        (gb_mod, "GroundingDINOGPUDetector", _FakeDINO),
+        (pl_mod, "SAM21MaskPropagatorGPU", _FakeSAM21),
+        (gb4_mod, "SAM21MaskPropagatorGPU", _FakeSAM21),
+        (pl_mod, "MoGe2MetricDepthGPU", _FakeMoGe2),
+        (gb4_mod, "MoGe2MetricDepthGPU", _FakeMoGe2),
+    ):
+        if hasattr(mod, attr):
+            monkeypatch.setattr(mod, attr, cls)
+
+    vp = _make_clip(tmp_path / "gpu_sim.mp4", dur=0.8, frames=24, lavfi="testsrc")
+    cfg = load_config(profile="gpu_t4_strict_clean")
+    cfg.runtime.fail_on_degradation = True
+    cfg.privacy.use_gpu_blur = False
+    cfg.privacy.use_nvenc = False
+    cfg.export.formats = ["lerobot_v3", "parquet_json"]
+    cfg.export.render_qa_overlay = False
+    cfg.export.export_3d_viewer = False
+    cfg.export.generate_html_report = False
+
+    pipe = EgoAnnotateV3Pipeline(cfg=cfg)
+    orig_gpu_fn = pipe._run_gpu_enrichment
+    def _wrapped_gpu(*a, **kw):
+        import types as _types
+        orig_avail = torch.cuda.is_available
+        orig_name = torch.cuda.get_device_name
+        orig_props = torch.cuda.get_device_properties
+        orig_empty = torch.cuda.empty_cache
+        orig_mem = getattr(torch.cuda, "mem_get_info", None)
+        torch.cuda.is_available = lambda: True  # type: ignore[assignment]
+        torch.cuda.get_device_name = lambda idx=0: "Tesla T4"  # type: ignore[assignment]
+        torch.cuda.get_device_properties = lambda idx=0: _types.SimpleNamespace(name="Tesla T4", total_memory=15 * (1024 ** 3), major=7, minor=5)  # type: ignore[assignment]
+        torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
+        if orig_mem is not None:
+            torch.cuda.mem_get_info = lambda idx=0: (14 * (1024 ** 3), 15 * (1024 ** 3))  # type: ignore[assignment]
+        try:
+            return orig_gpu_fn(*a, **kw)
+        finally:
+            torch.cuda.is_available = orig_avail  # type: ignore[assignment]
+            torch.cuda.get_device_name = orig_name  # type: ignore[assignment]
+            torch.cuda.get_device_properties = orig_props  # type: ignore[assignment]
+            torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
+            if orig_mem is not None:
+                torch.cuda.mem_get_info = orig_mem  # type: ignore[assignment]
+    pipe._run_gpu_enrichment = _wrapped_gpu  # type: ignore[method-assign]
+
+    ep_dir = tmp_path / "ep_gpu_sim"
+    rep = pipe.run_video(vp, ep_dir, episode_id="ep_gpu_sim", use_cache=False)
+
+    # Zero warn degradations under strict_no_fallback
+    warn_degs = [d for d in rep.get("degradations", []) if d.get("severity") == "warn"]
+    assert warn_degs == [], f"Unexpected GPU degradations: {warn_degs}"
+    assert rep["gpu_enrichment"]["grounding_dino"]["total_detections"] > 0
+    assert rep["gpu_enrichment"]["sam21"]["available"] is True
+    assert rep["gpu_enrichment"]["metric_depth"]["backend_used"] == "moge2_mit"
+
+    # Verify all 3 Hungarian-tracked objects have non-zero 3D pos_world_m interpolated across EVERY 30 Hz frame
+    ann = json.loads((ep_dir / "annotations.json").read_text(encoding="utf-8"))
+    assert len(ann["frames"]) == 24
+    non_kf_checked = 0
+    for fr in ann["frames"]:
+        objs = fr.get("objects", [])
+        assert len(objs) >= 3, f"Expected 3 Hungarian-tracked objects at frame {fr['frame_idx']}, got {len(objs)}"
+        for o in objs[:3]:
+            pw = o.get("pos_world_m", [0.0, 0.0, 0.0])
+            assert any(abs(float(v)) > 1e-4 for v in pw), f"Zero 3D pos_world_m at frame {fr['frame_idx']} for {o}"
+        if int(fr["frame_idx"]) not in (0, 23):
+            non_kf_checked += 1
+    assert non_kf_checked > 0
+
+    # Full G06 + G14-G20 commercial-strict audit on the GPU-enriched episode
+    cert = generate_audit_bundle(ep_dir, commercial_strict=True, run_smoke_train=False)
+    assert cert["automated_audit_passed"] is True, f"GPU-sim audit failed: {cert['hard_failures']}"
+
+
+def test_p7_strict_runtime_fallbacks_moge_normals_and_smoke_train(tmp_path: Path, monkeypatch) -> None:
+    """Verify:
+    1) 1080p MoGe-2 downscaled depth uses depth-resolution intrinsics for exact tilted-plane normals.
+    2) SAM 2.1 runtime box_mask_fallback and Qwen3-VL runtime failure both abort under --strict-no-fallback.
+    3) CLI `batch-gpu --strict-no-fallback` exits non-zero on degradation.
+    4) `audit-bundle --commercial-strict --smoke-train` passes on BOTH an episode and a sharded dataset."""
+    import torch
+    from src.egoannotate.cli import main as cli_main
+    from src.egoannotate.gpu_backends_v4 import MoGe2MetricDepthGPU
+    from src.egoannotate.lerobot_sharding import pack_sharded_lerobot_v3
+    import src.egoannotate.pipeline_v3 as pl_mod
+    import src.egoannotate.gpu_backends as gb_mod
+    import src.egoannotate.gpu_backends_v4 as gb4_mod
+
+    # 1. Analytic tilted-plane normal check on 1080p frame downscaled to 768x432
+    class _TiltedMoGeModel:
+        def infer(self, inp: torch.Tensor) -> dict[str, torch.Tensor]:
+            _, dh, dw = inp.shape
+            k_norm = torch.tensor([[0.8, 0.0, 0.5], [0.0, 0.8 * (dw / dh), 0.5], [0.0, 0.0, 1.0]], dtype=torch.float32)
+            fx_d, cx_d = float(k_norm[0, 0]) * dw, float(k_norm[0, 2]) * dw
+            us = torch.arange(dw, dtype=torch.float32)[None, :].expand(dh, dw)
+            # Plane z = 1 / (1 - 0.5 * (u - cx)/fx) => exact normal proportional to (0.5, 0, -1) => unit (+-0.4472, 0, +-0.8944)
+            denom = 1.0 - 0.5 * (us - cx_d) / fx_d
+            depth = torch.clamp(1.0 / denom, 0.2, 5.0)
+            return {"depth": depth, "intrinsics": k_norm, "mask": torch.ones((dh, dw), dtype=torch.bool)}
+
+    runner = object.__new__(MoGe2MetricDepthGPU)
+    runner.device = "cpu"
+    runner.dtype = torch.float32
+    runner.backend_used = "moge2_mit"
+    runner._moge_model = _TiltedMoGeModel()
+    runner._fallback_dav2 = None
+    frame_1080p = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    moge_out = runner.infer_batch([frame_1080p])[0]
+    n_mean = np.asarray(moge_out["mean_normal"], dtype=np.float64)
+    n_mean = n_mean / max(float(np.linalg.norm(n_mean)), 1e-6)
+    expected = np.asarray([-0.5, 0.0, 1.0], dtype=np.float64)
+    expected /= np.linalg.norm(expected)
+    cos_sim = abs(float(np.dot(n_mean, expected)))
+    assert cos_sim > 0.995, f"1080p MoGe-2 downscaled normal skewed by intrinsics mismatch: got {n_mean.tolist()}, cos={cos_sim:.4f}"
+
+    # 2. Qwen3-VL silent runtime failure + SAM 2.1 runtime box_mask_fallback must trip --strict-no-fallback
+    class _FailingQwen:
+        def __init__(self, **kw):
+            self.generation_successes = 0
+            self.generation_errors = 3
+        def discover_scene_and_objects(self, frames):
+            return {"task_goal": "", "environment_tag": "", "domain_taxonomy": "", "objects": []}
+        def describe_segment_keyframes(self, frames, verb):
+            return ""
+        def release_vram(self): pass
+
+    class _OkDINO:
+        def __init__(self, **kw): pass
+        def detect_batch(self, frames_bgr, batch_size=8):
+            return [[{"label": "tool", "score": 0.9, "bbox_xyxy": [20.0, 20.0, 90.0, 90.0]}] for _ in frames_bgr]
+
+    class _FallbackSAM21:
+        def __init__(self, **kw):
+            self.available = True
+        def segment_boxes(self, bgr, boxes):
+            h, w = bgr.shape[:2]
+            m = np.zeros((h, w), dtype=bool)
+            m[20:90, 20:90] = True
+            return [{"mask": m, "area_frac": float(m.mean()), "polygon_norm": [[0.1, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3]], "backend": "box_mask_fallback"}]
+        def compute_mask_iou(self, a, b): return 0.1
+
+    class _OkMoGe:
+        def __init__(self, **kw): self.backend_used = "moge2_mit"
+        def infer_batch(self, frames_bgr, batch_size=4):
+            return [{"depth_m": np.full(b.shape[:2], 0.8, dtype=np.float32), "mean_normal": [0.0, 0.0, 1.0],
+                     "intrinsics_3x3": np.array([[280.0, 0.0, b.shape[1] * 0.5], [0.0, 280.0, b.shape[0] * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
+                     "median_depth_m": 0.8, "is_metric": True, "backend": "moge2_mit"} for b in frames_bgr]
+
+    with monkeypatch.context() as mp:
+        for mod, attr, cls in (
+            (pl_mod, "Qwen3VLFastAnnotator", _FailingQwen),
+            (gb4_mod, "Qwen3VLFastAnnotator", _FailingQwen),
+            (pl_mod, "GroundingDINOGPUDetector", _OkDINO),
+            (gb_mod, "GroundingDINOGPUDetector", _OkDINO),
+            (pl_mod, "SAM21MaskPropagatorGPU", _FallbackSAM21),
+            (gb4_mod, "SAM21MaskPropagatorGPU", _FallbackSAM21),
+            (pl_mod, "MoGe2MetricDepthGPU", _OkMoGe),
+            (gb4_mod, "MoGe2MetricDepthGPU", _OkMoGe),
+        ):
+            if hasattr(mod, attr):
+                mp.setattr(mod, attr, cls)
+        vp_fail = _make_clip(tmp_path / "strict_fail.mp4", dur=0.6, frames=18, lavfi="testsrc")
+        cfg_fail = load_config(profile="gpu_t4_strict_clean")
+        cfg_fail.runtime.fail_on_degradation = True
+        cfg_fail.privacy.use_gpu_blur = False
+        cfg_fail.privacy.use_nvenc = False
+        cfg_fail.export.formats = ["lerobot_v3"]
+        pipe_f = EgoAnnotateV3Pipeline(cfg=cfg_fail)
+        orig_g = pipe_f._run_gpu_enrichment
+        def _sim_t4(*a, **kw):
+            import types as _types
+            oa, on, op, oe = torch.cuda.is_available, torch.cuda.get_device_name, torch.cuda.get_device_properties, torch.cuda.empty_cache
+            torch.cuda.is_available = lambda: True  # type: ignore[assignment]
+            torch.cuda.get_device_name = lambda i=0: "Tesla T4"  # type: ignore[assignment]
+            torch.cuda.get_device_properties = lambda i=0: _types.SimpleNamespace(name="Tesla T4", total_memory=15 * (1024 ** 3), major=7, minor=5)  # type: ignore[assignment]
+            torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
+            try:
+                return orig_g(*a, **kw)
+            finally:
+                torch.cuda.is_available, torch.cuda.get_device_name, torch.cuda.get_device_properties, torch.cuda.empty_cache = oa, on, op, oe  # type: ignore[assignment]
+        pipe_f._run_gpu_enrichment = _sim_t4  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="StrictNoFallbackViolation") as exc_info:
+            pipe_f.run_video(vp_fail, tmp_path / "ep_strict_fail", episode_id="ep_strict_fail", use_cache=False)
+        err_msg = str(exc_info.value)
+        assert "object_segmenter:sam21_apache->opencv_roi_mask" in err_msg, err_msg
+        assert "vlm:qwen3_vl_local->qwen3_vl_runtime_failed" in err_msg, err_msg
+
+    # 3. CLI batch-gpu --strict-no-fallback exits non-zero when GPU profile degrades on CPU
+    in_batch = tmp_path / "batch_strict_in"
+    in_batch.mkdir()
+    _make_clip(in_batch / "c1.mp4", dur=0.5, frames=15, lavfi="testsrc")
+    rc_strict = cli_main(["batch-gpu", str(in_batch), "--out", str(tmp_path / "batch_strict_out"), "--profile", "gpu_t4_strict_clean", "--strict-no-fallback"])
+    assert rc_strict == 1, f"Expected non-zero exit code on strict batch failure, got {rc_strict}"
+
+    # 4. Real PyTorch --smoke-train audit-bundle on BOTH episode and sharded dataset
+    vp_ok = _make_clip(tmp_path / "smoke_ok.mp4", dur=0.8, frames=24, lavfi="testsrc")
+    cfg_ok = load_config(profile="cpu_smoke")
+    cfg_ok.export.formats = ["lerobot_v3", "parquet_json"]
+    cfg_ok.export.render_qa_overlay = False
+    cfg_ok.export.export_3d_viewer = False
+    cfg_ok.export.generate_html_report = False
+    ep_ok = tmp_path / "ep_smoke_ok"
+    EgoAnnotateV3Pipeline(cfg=cfg_ok).run_video(vp_ok, ep_ok, episode_id="ep_smoke_ok", use_cache=False)
+    cert_ep = generate_audit_bundle(ep_ok, commercial_strict=True, run_smoke_train=True)
+    assert cert_ep["automated_audit_passed"] is True, cert_ep["hard_failures"]
+    assert cert_ep["checks"]["policy_gate"]["policy_smoke"]["finite_predictions"] is True
+
+    # 4a. Quarantine guard: zero-hand testsrc episode MUST be rejected by sharder
+    with pytest.raises(RuntimeError, match="No valid episodes passed QA/privacy gates"):
+        pack_sharded_lerobot_v3([ep_ok], tmp_path / "lerobot_v3_quarantined", run_validation_gate=True)
+
+    # 4b. Verified episode sharding -> export-groot-v2 CLI -> sharded --smoke-train -> scaffold-gold CLI
+    import shutil as _shutil
+    runs_sg = tmp_path / "verified_runs"
+    ep_pass = runs_sg / "ep_smoke_ok"
+    _shutil.copytree(ep_ok, ep_pass)
+    rep_p = ep_pass / "run_report.json"
+    rep_d = json.loads(rep_p.read_text(encoding="utf-8"))
+    rep_d["quality"]["verdict"] = "PASS"
+    rep_d["quality"]["robot_readiness_score"] = 0.95
+    rep_p.write_text(json.dumps(rep_d, indent=2), encoding="utf-8")
+
+    shard_ok = tmp_path / "lerobot_v3_sharded"
+    pack_sharded_lerobot_v3([ep_pass], shard_ok, run_validation_gate=True)
+    cert_sh = generate_audit_bundle(shard_ok, commercial_strict=True, run_smoke_train=True)
+    assert cert_sh["automated_audit_passed"] is True, cert_sh["hard_failures"]
+    assert cert_sh["checks"]["policy_gate"]["policy_smoke"]["finite_predictions"] is True
+
+    groot_v2_dir = tmp_path / "groot_v2_cli_out"
+    assert cli_main(["export-groot-v2", str(shard_ok), "--out", str(groot_v2_dir)]) == 0
+    assert (groot_v2_dir / "meta" / "modality.json").exists()
+
+    gold_dir = tmp_path / "gold_cli_out"
+    assert cli_main([
+        "scaffold-gold", str(runs_sg),
+        "--out-gold", str(gold_dir / "gold_set.json"),
+        "--out-csv", str(gold_dir / "chirality_labels.csv"),
+        "--samples-per-episode", "4",
+    ]) == 0
+    assert (gold_dir / "blind_annotator.html").exists() and (gold_dir / "blind_annotator.html").stat().st_size > 2000

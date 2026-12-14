@@ -322,13 +322,20 @@ class EgoAnnotateV3Pipeline:
                         captioned += 1
                         if len(sample_captions) < 5:
                             sample_captions.append(cap_txt)
-                language.vlm_backend = self.cfg.semantic.vlm_backend
-                language.model_id = self.cfg.semantic.model_id
+                qwen_errs = int(getattr(qwen_annotator, "generation_errors", 0))
+                qwen_ok_n = int(getattr(qwen_annotator, "generation_successes", 0))
+                vlm_produced = bool(captioned > 0 or disc_labels or scene_info.get("task_goal") or qwen_ok_n > 0)
+                if vlm_produced:
+                    language.vlm_backend = self.cfg.semantic.vlm_backend
+                    language.model_id = self.cfg.semantic.model_id
+                else:
+                    language.vlm_backend = "qwen3_vl_runtime_failed" if qwen_errs > 0 else "geometric_grounded"
                 metrics["local_vlm"] = {
                     "model_id": self.cfg.semantic.model_id,
                     "segments_captioned": captioned,
                     "total_non_idle_segments": len(non_idle),
                     "fallback_captioned_segments": max(0, len(non_idle) - captioned),
+                    "generation_errors": qwen_errs,
                     "sample_captions": sample_captions,
                     "wall_s": round(time.perf_counter() - t_cap, 2),
                 }
@@ -456,6 +463,7 @@ class EgoAnnotateV3Pipeline:
                 mixed_precision=self.cfg.runtime.mixed_precision,
             )
             kf_mask_info: dict[int, tuple[float, float, list[list[float]]]] = {}
+            sam21_fallback_seen = False
             for fi, box in kf_boxes.items():
                 bgr = kf_images.get(fi)
                 fr_opt = frames_by_idx.get(fi)
@@ -465,6 +473,8 @@ class EgoAnnotateV3Pipeline:
                 seg_res = sam21.segment_boxes(bgr, [box])
                 if not seg_res:
                     continue
+                if seg_res[0].get("backend") == "box_mask_fallback":
+                    sam21_fallback_seen = True
                 m_obj = seg_res[0]["mask"]
                 h_mask = _hand_bbox_mask(fr_opt, w_im, h_im)
                 iou_val = sam21.compute_mask_iou(m_obj, h_mask)
@@ -480,7 +490,13 @@ class EgoAnnotateV3Pipeline:
                     frames, kf_mask_info, video_path=video_path, fps_ratio=fps_ratio,
                     max_propagate_gap=150, img_width=int(w_im), img_height=int(h_im),
                 )
-            metrics["sam21"] = {"available": sam21.available, "keyframes_segmented": len(kf_mask_info), **prop_stats, "wall_s": round(time.perf_counter() - t0, 2)}
+            metrics["sam21"] = {
+                "available": bool(sam21.available and not sam21_fallback_seen),
+                "runtime_fallback": sam21_fallback_seen,
+                "keyframes_segmented": len(kf_mask_info),
+                **prop_stats,
+                "wall_s": round(time.perf_counter() - t0, 2),
+            }
             import os as _os, torch as _th
             _pin_vram = _os.environ.get("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS") == "1" and _th.cuda.is_available() and _th.cuda.get_device_properties(0).total_memory >= 20 * (1024 ** 3)
             if constrained_vram and not _pin_vram:
@@ -543,6 +559,7 @@ class EgoAnnotateV3Pipeline:
                     [round(float(v), 3) for v in row] for row in k_mean.tolist()
                 ]
             kf_normals: dict[int, list[float]] = {}
+            kf_obj_world_by_tid: dict[int, list[tuple[int, np.ndarray]]] = {}
             for fi, bgr, dout in zip(kf_keys, kf_bgrs, depth_outs):
                 kf_normals[fi] = [float(v) for v in dout["mean_normal"]]
                 fr_opt = frames_by_idx.get(fi)
@@ -559,6 +576,26 @@ class EgoAnnotateV3Pipeline:
                         xyz_cam, _ = lift_box_to_3d_centroid(b_lift, dout["depth_m"], dout["intrinsics_3x3"], w_im, h_im)
                         xyz_w = (r_wc @ np.asarray(xyz_cam, dtype=np.float64)) + t_wc
                         obj_st.pos_world_m = [round(float(v), 5) for v in xyz_w]
+                        kf_obj_world_by_tid.setdefault(int(obj_st.track_id), []).append((int(fi), xyz_w))
+
+            if kf_obj_world_by_tid:
+                for tid, pts in kf_obj_world_by_tid.items():
+                    pts.sort(key=lambda t: t[0])
+                for fr in frames:
+                    for obj_st in fr.objects[:3]:
+                        pts = kf_obj_world_by_tid.get(int(obj_st.track_id))
+                        if not pts:
+                            continue
+                        if len(pts) == 1:
+                            interp_w = pts[0][1]
+                        else:
+                            xs = np.asarray([p[0] for p in pts], dtype=np.float64)
+                            ys = np.stack([p[1] for p in pts], axis=0)
+                            interp_w = np.asarray(
+                                [np.interp(float(fr.frame_idx), xs, ys[:, ax]) for ax in range(3)],
+                                dtype=np.float64,
+                            )
+                        obj_st.pos_world_m = [round(float(v), 5) for v in interp_w]
 
             if kf_normals:
                 sorted_nkfs = sorted(kf_normals.keys())

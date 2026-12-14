@@ -868,7 +868,8 @@ def export_mcap_ros2(ir: EpisodeIR, out_dir: Path, retargeted: dict[str, Embodim
         stamp = {"sec": int(ts_ns // 1_000_000_000), "nsec": int(ts_ns % 1_000_000_000)}
         p1 = json.dumps({"frame_idx": fr.frame_idx, "camera_pose_world": fr.camera_pose.pos_world_m + fr.camera_pose.quat_xyzw_world,
                          "left_wrist_world_m": fr.left_hand.wrist_pos_world_m, "right_wrist_world_m": fr.right_hand.wrist_pos_world_m,
-                         "canonical_delta_action": fr.canonical_delta_action, "contact_event_tags": fr.contact_event_tags, "proprio_valid": fr.proprio_valid}).encode("utf-8")
+                         "canonical_delta_action": fr.canonical_delta_action, "contact_event_tags": fr.contact_event_tags, "proprio_valid": fr.proprio_valid,
+                         "objects": [{"track_id": int(o.track_id), "label": str(o.label), "role": str(o.role), "pos_world_m": list(o.pos_world_m)} for o in fr.objects[:4]]}).encode("utf-8")
         buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 1, seq, ts_ns, ts_ns) + p1)); total_records += 1
         cp, cq = fr.camera_pose.pos_world_m, fr.camera_pose.quat_xyzw_world
         tfs = [{"timestamp": stamp, "parent_frame_id": "world", "child_frame_id": "ego_camera",
@@ -881,7 +882,12 @@ def export_mcap_ros2(ir: EpisodeIR, out_dir: Path, retargeted: dict[str, Embodim
                             "translation": {"x": hp[0], "y": hp[1], "z": hp[2]}, "rotation": {"x": hq[0], "y": hq[1], "z": hq[2], "w": hq[3]}})
                 spheres.append({"pose": {"position": {"x": hp[0], "y": hp[1], "z": hp[2]}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}, "size": {"x": 0.035, "y": 0.035, "z": 0.035}, "color": rgba})
         buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 2, seq, ts_ns, ts_ns) + json.dumps({"transforms": tfs}).encode("utf-8"))); total_records += 1
-        buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 3, seq, ts_ns, ts_ns) + json.dumps({"entities": [{"timestamp": stamp, "frame_id": "world", "id": "ego_hands", "spheres": spheres}]}).encode("utf-8"))); total_records += 1
+        obj_cubes = [
+            {"pose": {"position": {"x": o.pos_world_m[0], "y": o.pos_world_m[1], "z": o.pos_world_m[2]}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}},
+             "size": {"x": 0.05, "y": 0.05, "z": 0.05}, "color": {"r": 1.0, "g": 0.85, "b": 0.15, "a": 0.85}}
+            for o in fr.objects[:4] if len(o.pos_world_m) == 3 and any(abs(float(v)) > 1e-4 for v in o.pos_world_m)
+        ]
+        buf.extend(_mcap_record(0x05, struct.pack("<HIQQ", 3, seq, ts_ns, ts_ns) + json.dumps({"entities": [{"timestamp": stamp, "frame_id": "world", "id": "ego_hands", "spheres": spheres, "cubes": obj_cubes}]}).encode("utf-8"))); total_records += 1
         if primary_emb is not None:
             en, et = primary_emb
             js = json.dumps({"timestamp": stamp, "embodiment": en, "name": list(et.joint_names), "position": [round(float(v), 5) for v in et.qpos[seq]]}).encode("utf-8")

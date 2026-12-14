@@ -30,7 +30,7 @@ DISALLOWED_COMMERCIAL_TOKENS = (
 
 
 class RuntimeConfig(BaseModel):
-    profile: Literal["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean"] = "auto"
+    profile: Literal["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean"] = "auto"
     device: Literal["auto", "cpu", "cuda"] = "auto"
     mixed_precision: Literal["fp32", "fp16", "bf16"] = "fp32"
     num_workers: int = Field(default=2, ge=1, le=64)

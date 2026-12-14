@@ -919,6 +919,20 @@ def prepare_annotations_and_retargeting(
                 "target_ee_quat_xyzw": [round(float(v), 6) for v in franka_tgt_quat[i]],
                 "contact_left": bool(fr.tactile_left.contact_prob >= 0.5),
                 "contact_right": bool(fr.tactile_right.contact_prob >= 0.5),
+                "objects": [
+                    {
+                        "track_id": int(o.track_id),
+                        "label": str(o.label),
+                        "role": str(o.role),
+                        "score": round(float(o.score), 4),
+                        "bbox_xyxy": [round(float(v), 2) for v in o.bbox_xyxy],
+                        "pos_world_m": [round(float(v), 5) for v in o.pos_world_m],
+                        "mask_area_frac": round(float(o.mask_area_frac), 5),
+                        "mask_iou_with_hand": round(float(o.mask_iou_with_hand), 4),
+                        "in_hand": str(o.in_hand),
+                    }
+                    for o in fr.objects[:6]
+                ],
             }
         )
 

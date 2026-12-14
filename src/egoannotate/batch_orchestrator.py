@@ -455,6 +455,8 @@ def _gpu_worker_loop(
                         f"(attempt {attempt_idx}/2): {last_exc}",
                         flush=True,
                     )
+                    if "StrictNoFallbackViolation" in str(exc):
+                        break
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                     if attempt_idx == 2:
