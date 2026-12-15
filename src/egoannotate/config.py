@@ -56,7 +56,7 @@ class PerceptionConfig(BaseModel):
     segmenter_backend: str = "opencv_roi_mask"
     hand_min_detection_conf: float = Field(default=0.35, ge=0.05, le=0.99)
     hand_min_tracking_conf: float = Field(default=0.45, ge=0.05, le=0.99)
-    max_num_hands: int = Field(default=2, ge=1, le=2)
+    max_num_hands: int = Field(default=2, ge=1, le=6)
     enable_upper_body: bool = True
     body_sample_stride: int = Field(default=1, ge=1, le=10)
     smoothing_method: Literal["one_euro", "savgol", "none"] = "one_euro"

@@ -14,6 +14,18 @@ DEFAULT_GOLD_THRESHOLDS: dict[str, float] = {
 
 def build_pipeline_eval_view(episode_dir: Path) -> dict[str, Any]:
     ep_dir = Path(episode_dir)
+    ev_p = ep_dir / "pipeline_eval_view.json"
+    if ev_p.exists():
+        try:
+            existing = json.loads(ev_p.read_text(encoding="utf-8"))
+            if existing.get("provenance") and existing.get("frames"):
+                if "image_size_wh" not in existing and existing.get("image_size"):
+                    existing["image_size_wh"] = existing["image_size"]
+                if "image_size" not in existing and existing.get("image_size_wh"):
+                    existing["image_size"] = existing["image_size_wh"]
+                return existing
+        except Exception:
+            pass
     rep = json.loads((ep_dir / "run_report.json").read_text(encoding="utf-8"))
     vid = rep.get("video") or {}
     w, h = max(int(vid.get("width", 640)), 1), max(int(vid.get("height", 360)), 1)
@@ -42,7 +54,7 @@ def build_pipeline_eval_view(episode_dir: Path) -> dict[str, Any]:
             frames_out.append({"frame_idx": int(fr["frame_idx"]), "hands": hs})
         for idx, s in enumerate(ann.get("segments", [])):
             segs_out.append({"index": idx, "start_s": float(s.get("start_s", 0.0)), "end_s": float(s.get("end_s", 0.0)), "caption": str(s.get("caption", s.get("semantic_description", "")))})
-    view = {"schema": "ego_eval_view_v1", "episode_id": str(rep.get("episode_id", ep_dir.name)), "image_size_wh": [w, h], "frames": frames_out, "segments": segs_out}
+    view = {"schema_version": "ego_eval_view_v1", "schema": "ego_eval_view_v1", "episode_id": str(rep.get("episode_id", ep_dir.name)), "image_size": [w, h], "image_size_wh": [w, h], "frames": frames_out, "segments": segs_out}
     (ep_dir / "pipeline_eval_view.json").write_text(json.dumps(view, indent=2), encoding="utf-8")
     return view
 
@@ -59,10 +71,10 @@ def scaffold_blind_gold_templates(episode_dirs: list[Path], output_gold_json: Pa
             fi = int(frames[int(s_i)]["frame_idx"])
             hf.append({"frame_idx": fi, "hands": []}); cf.append({"frame_idx": fi, "hand": "right", "contact": None})
             csv_rows.append({"clip_id": ep_id, "frame_idx": fi, "wrist_x_norm": "", "true_side_of_wearer_hand_in_image": ""})
-        eps_block[ep_id] = {"image_size_wh": view["image_size_wh"], "hand_frames": hf, "contact_frames": cf, "segment_boundaries_s": [],
+        eps_block[ep_id] = {"image_size": view["image_size_wh"], "image_size_wh": view["image_size_wh"], "hand_frames": hf, "contact_frames": cf, "segment_boundaries_s": [],
                             "caption_ratings": [{"segment_index": s["index"], "caption": s["caption"], "correct": None} for s in view["segments"][:10]], "head_frames": []}
     output_gold_json.parent.mkdir(parents=True, exist_ok=True)
-    output_gold_json.write_text(json.dumps({"schema": "ego_gold_v1", "blind": True, "label_status": "unlabelled_blind_template", "created_utc": datetime.now(timezone.utc).isoformat(), "episodes": eps_block}, indent=2), encoding="utf-8")
+    output_gold_json.write_text(json.dumps({"schema_version": "ego_gold_v1", "schema": "ego_gold_v1", "blind": True, "label_status": "unlabelled_blind_template", "created_utc": datetime.now(timezone.utc).isoformat(), "episodes": eps_block}, indent=2), encoding="utf-8")
     output_chirality_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(output_chirality_csv, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["clip_id", "frame_idx", "wrist_x_norm", "true_side_of_wearer_hand_in_image"])
@@ -199,7 +211,7 @@ body{background:#0b0d10;color:#e8ecef;font-family:ui-sans-serif,system-ui,sans-s
 .row{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start;}
 button{background:#e8ecef;color:#0b0d10;border:none;border-radius:6px;padding:8px 14px;font-weight:600;cursor:pointer;margin:0 6px 6px 0;}
 button.sec{background:#252c38;color:#e8ecef;}
-button.act{background:#3b82f6;color:#fff;}
+button.act{background:#2563eb;color:#fff;outline:2px solid #93c5fd;}
 canvas{border:1px solid #303846;border-radius:8px;cursor:crosshair;max-width:100%;background:#000;}
 .meta{color:#9aa4b2;font-size:13px;}
 .pill{display:inline-block;padding:3px 8px;border-radius:99px;background:#202733;margin:0 6px 6px 0;font-size:12px;}
@@ -299,7 +311,7 @@ function rateCap(idx, v){ const {obj} = curEp(); if(obj && obj.caption_ratings[i
 function step(d){ const {obj} = curEp(); if(!obj) return; fi = Math.max(0, Math.min((obj.hand_frames||[]).length - 1, fi + d)); render(); }
 function stepEp(d){ ei = (ei + d + EP_IDS.length) % Math.max(1, EP_IDS.length); fi = 0; render(); }
 function downloadBlob(name, text, mime){ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([text],{type:mime})); a.download=name; a.click(); }
-function downloadGold(){ GOLD.blind = true; GOLD.schema = 'ego_gold_v1'; GOLD.label_status = 'human_blind_labelled'; downloadBlob('gold_set_labeled.json', JSON.stringify(GOLD, null, 2), 'application/json'); }
+function downloadGold(){ GOLD.blind = true; GOLD.schema_version = 'ego_gold_v1'; GOLD.schema = 'ego_gold_v1'; GOLD.label_status = 'human_blind_labelled'; downloadBlob('gold_set_labeled.json', JSON.stringify(GOLD, null, 2), 'application/json'); }
 function downloadChiralityCsv(){
   let rows = ['clip_id,frame_idx,wrist_x_norm,true_side_of_wearer_hand_in_image'];
   for(const [id, obj] of Object.entries(GOLD.episodes || {})){
@@ -307,7 +319,7 @@ function downloadChiralityCsv(){
       for(const h of (hf.hands || [])){ if(h.wearer){ rows.push(`${id},${hf.frame_idx},${h.wrist_xy_norm[0]},${h.side}`); } }
     }
   }
-  downloadBlob('chirality_labels.csv', rows.join('\n')+'\n', 'text/csv');
+  downloadBlob('chirality_labels.csv', rows.join('\\n')+'\\n', 'text/csv');
 }
 document.addEventListener('keydown', e => {
   if(e.key==='a'||e.key==='ArrowLeft') step(-1);

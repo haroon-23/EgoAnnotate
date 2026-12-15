@@ -123,14 +123,15 @@ def main():
     r.check(f"gold set readable ({a.gold})", gold is not None, "")
     r.check("pipeline_eval_view.json readable", view is not None, "")
     if gold is None or view is None: return r.finish(a.json_out)
-    r.check("gold set declares blind labelling", gold.get("blind") is True and gold.get("schema_version") == "ego_gold_v1", f"blind={gold.get('blind')} schema={gold.get('schema_version')}")
+    _g_schema = gold.get("schema_version") or gold.get("schema")
+    r.check("gold set declares blind labelling", gold.get("blind") is True and _g_schema == "ego_gold_v1", f"blind={gold.get('blind')} schema={_g_schema}")
     cnt = count_gold(gold); r.info["gold_counts"] = cnt
     for k, need in M.items(): r.check(f"gold set size: {k}", cnt[k] >= need, f"{cnt[k]} (need >= {need})")
     eid = view.get("episode_id") or ep.name
     g = (gold.get("episodes") or {}).get(eid) or (gold.get("episodes") or {}).get(ep.name)
     if g is None:
         r.check(f"episode '{eid}' present in gold set", False, "episode not measured", warn=a.allow_missing_episode); return r.finish(a.json_out)
-    size = g.get("image_size") or view.get("image_size"); r.check("image_size known", bool(size), str(size))
+    size = g.get("image_size") or g.get("image_size_wh") or view.get("image_size") or view.get("image_size_wh"); r.check("image_size known", bool(size), str(size))
     if not size: return r.finish(a.json_out)
     h = eval_hands(g, view, size, T); c = eval_contact(g, view); b = eval_boundaries(g, view, T["boundary_tol_s"]); cap = eval_captions(g, view); hd = eval_heads(g, ep, T)
     r.info.update(hands=h, contact=c, boundaries=b, captions=cap, heads=hd)

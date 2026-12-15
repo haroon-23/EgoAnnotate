@@ -142,7 +142,7 @@ class MediaPipeHandTracker:
         self.infer_width = int(infer_width)
         self._mp_hands = mp.solutions.hands.Hands(
             static_image_mode=False,
-            max_num_hands=cfg.max_num_hands,
+            max_num_hands=max(int(cfg.max_num_hands), 4),
             model_complexity=1,
             min_detection_confidence=cfg.hand_min_detection_conf,
             min_tracking_confidence=cfg.hand_min_tracking_conf,
@@ -191,6 +191,36 @@ class MediaPipeHandTracker:
             pts_3d[i] = [(u - cx) * z_wrist / fx, (v - cy) * z_wrist / fy, z_wrist]
         return pts_3d
 
+    def _select_wearer_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        w: int,
+        h: int,
+    ) -> list[dict[str, Any]]:
+        """Rank detected hands by egocentric wearer likelihood to reject bystander hands."""
+        if len(candidates) <= 2:
+            return candidates
+        wf, hf = max(float(w), 1.0), max(float(h), 1.0)
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for c in candidates:
+            lm = c["lm_2d"]
+            wx, wy = float(lm[0, 0]) / wf, float(lm[0, 1]) / hf
+            mcp_y = float(lm[9, 1]) / hf
+            palm_norm = float(np.linalg.norm(lm[5] - lm[17])) / wf
+            lower_prior = wy
+            center_prior = 1.0 - abs(wx - 0.5)
+            upward_bonus = 0.20 if mcp_y <= wy + 0.04 else -0.15
+            cont_bonus = 0.0
+            for side in ("left", "right"):
+                prev = self._prev_wrist_px[side]
+                if prev is not None and self._missing_streak[side] < 12:
+                    d = float(np.linalg.norm(c["wrist_px"] - prev)) / wf
+                    cont_bonus = max(cont_bonus, max(0.0, 0.45 * (1.0 - d / 0.25)))
+            score = (1.8 * palm_norm) + (0.65 * lower_prior) + (0.45 * center_prior) + upward_bonus + cont_bonus
+            scored.append((score, c))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        return [c for _, c in scored[:2]]
+
     def _assign_handedness(
         self,
         candidates: list[dict[str, Any]],
@@ -198,6 +228,7 @@ class MediaPipeHandTracker:
         """Persistently match up to 2 detections to ('left', 'right') across crossings/re-entries."""
         if not candidates:
             return {}
+        w_ref = max(float(self.intrinsics.width), 1.0)
         if len(candidates) == 1:
             c = candidates[0]
             label = c["ego_label"]
@@ -206,26 +237,32 @@ class MediaPipeHandTracker:
             prev_other = self._prev_wrist_px[other]
             if prev_same is None and prev_other is not None:
                 dist_other = float(np.linalg.norm(c["wrist_px"] - prev_other))
-                if dist_other < 0.08 * self.intrinsics.width and c["score"] < 0.72:
+                if dist_other < 0.08 * w_ref and c["score"] < 0.72:
                     label = other
             return {label: c}
 
         c0, c1 = candidates[0], candidates[1]
 
-        def _cost(cand: dict[str, Any], side: str) -> float:
-            label_pen = 0.0 if cand["ego_label"] == side else 0.45 * cand["score"]
-            prev = self._prev_wrist_px[side]
-            if prev is not None and self._missing_streak[side] < 12:
-                dist_norm = float(np.linalg.norm(cand["wrist_px"] - prev)) / max(float(self.intrinsics.width), 1.0)
-            else:
-                # Weak spatial prior only when no history exists: left hand tends left half, right hand right half
-                x_norm = float(cand["wrist_px"][0]) / max(float(self.intrinsics.width), 1.0)
-                dist_norm = 0.12 * (x_norm if side == "left" else (1.0 - x_norm))
-            return label_pen + dist_norm
+        def _pair_cost(cand_l: dict[str, Any], cand_r: dict[str, Any]) -> float:
+            total = 0.0
+            has_hist = False
+            for cand, side in ((cand_l, "left"), (cand_r, "right")):
+                label_pen = 0.0 if cand["ego_label"] == side else 0.28 * cand["score"]
+                prev = self._prev_wrist_px[side]
+                if prev is not None and self._missing_streak[side] < 12:
+                    has_hist = True
+                    dist_norm = 2.5 * (float(np.linalg.norm(cand["wrist_px"] - prev)) / w_ref)
+                else:
+                    x_norm = float(cand["wrist_px"][0]) / w_ref
+                    dist_norm = 0.18 * (x_norm if side == "left" else (1.0 - x_norm))
+                total += label_pen + dist_norm
+            # Egocentric uncrossed prior: discourage assigning left wrist far to the right of right wrist
+            dx_inv = (float(cand_l["wrist_px"][0]) - float(cand_r["wrist_px"][0])) / w_ref
+            if dx_inv > 0.04:
+                total += (0.55 if not has_hist else 0.35) * dx_inv + (0.25 if not has_hist and dx_inv > 0.08 else 0.0)
+            return total
 
-        cost_0l_1r = _cost(c0, "left") + _cost(c1, "right")
-        cost_1l_0r = _cost(c1, "left") + _cost(c0, "right")
-        if cost_0l_1r <= cost_1l_0r:
+        if _pair_cost(c0, c1) <= _pair_cost(c1, c0):
             return {"left": c0, "right": c1}
         return {"left": c1, "right": c0}
 
@@ -267,7 +304,7 @@ class MediaPipeHandTracker:
                     }
                 )
 
-        assigned = self._assign_handedness(candidates[:2])
+        assigned = self._assign_handedness(self._select_wearer_candidates(candidates, w, h))
         states: dict[str, HandState] = {}
 
         for side in ("left", "right"):

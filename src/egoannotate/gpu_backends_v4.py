@@ -145,7 +145,7 @@ class MoGe2MetricDepthGPU:
 
     def __init__(
         self,
-        model_id: str = "Ruicheng/moge-2-vitb-normal",
+        model_id: str = "microsoft/moge-2-vitb-normal",
         device: str = "cuda",
         mixed_precision: str = "fp16",
     ) -> None:
@@ -801,7 +801,7 @@ class Qwen3VLFastAnnotator:
     notes="MoGe-2 metric depth, surface normals, validity mask, and normalized camera intrinsics.",
     license_url="https://github.com/microsoft/MoGe/blob/main/LICENSE",
 )
-def build_moge2_mit(model_id: str = "Ruicheng/moge-2-vitb-normal") -> dict[str, str]:
+def build_moge2_mit(model_id: str = "microsoft/moge-2-vitb-normal") -> dict[str, str]:
     return {"model_id": model_id, "license": "MIT", "runtime": "torch_cuda"}
 
 
