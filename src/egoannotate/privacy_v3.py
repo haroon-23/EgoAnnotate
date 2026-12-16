@@ -521,6 +521,34 @@ def _detect_face_boxes_enhanced(
     return merged
 
 
+def _detect_head_boxes_grounding_dino(
+    bgr: np.ndarray,
+    dino_detector: Any | None,
+) -> list[tuple[int, int, int, int]]:
+    """Use Apache-2.0 GroundingDINO to catch 3/4 profile, hairnet, and distant faces/heads on GPU."""
+    if dino_detector is None:
+        return []
+    h, w = bgr.shape[:2]
+    frame_area = float(max(w * h, 1))
+    boxes: list[tuple[int, int, int, int]] = []
+    try:
+        batch_out = dino_detector.detect_batch([bgr], batch_size=1)
+        dets = batch_out[0] if (isinstance(batch_out, list) and batch_out) else []
+        for item in dets or []:
+            bb = item.get("bbox_xyxy") or item.get("bbox") or item.get("box")
+            if not bb or len(bb) != 4:
+                continue
+            x1, y1, x2, y2 = int(round(bb[0])), int(round(bb[1])), int(round(bb[2])), int(round(bb[3]))
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w, x2), min(h, y2)
+            bw, bh = x2 - x1, y2 - y1
+            if bw >= 10 and bh >= 10 and (bw * bh) / frame_area <= 0.30:
+                boxes.append((x1, y1, x2, y2))
+    except Exception:
+        return []
+    return boxes
+
+
 def _detect_face_boxes_fullres(
     bgr: np.ndarray,
     detector: Any,
@@ -913,6 +941,19 @@ def export_sanitized_mp4(
         if cfg.enable_face_blur
         else None
     )
+    head_dino = None
+    if cfg.enable_face_blur and getattr(cfg, "enable_gpu_head_blur", False) and torch.cuda.is_available():
+        try:
+            from src.egoannotate.gpu_backends import GroundingDINOGPUDetector
+
+            head_dino = GroundingDINOGPUDetector(
+                prompts=["human face", "person head"],
+                device="cuda",
+                mixed_precision="fp16",
+            )
+        except Exception:
+            head_dino = None
+    gpu_head_detections_redacted = 0
     ocr_engine = _load_optional_ppocr_detector() if cfg.enable_ocr_blur else None
     active_mp_tracks: list[tuple[tuple[int, int, int, int], int]] = []
     active_mp_boxes: list[tuple[int, int, int, int]] = []
@@ -960,6 +1001,12 @@ def export_sanitized_mp4(
             if face_det is not None:
                 if (total_written % mp_stride) == 0:
                     mp_found = _detect_face_boxes_enhanced(fr, face_det, face_det_short)
+                    if head_dino is not None and (total_written % max(1, mp_stride * 2)) == 0:
+                        dino_heads = _detect_head_boxes_grounding_dino(fr, head_dino)
+                        for dbx in dino_heads:
+                            if not any(_boxes_iou(dbx, prev) >= 0.35 for prev in mp_found):
+                                mp_found.append(dbx)
+                                gpu_head_detections_redacted += 1
                     hold_ttl = mp_stride + 4
                     next_tracks: list[tuple[tuple[int, int, int, int], int]] = []
                     for bx in mp_found:
@@ -1053,6 +1100,8 @@ def export_sanitized_mp4(
         "frames_blurred": blurred_frames,
         "face_detections_redacted": face_detections_redacted,
         "mean_blurred_area_frac": round(blurred_area_sum / max(total_written, 1), 6),
+        "gpu_head_blur_enabled": bool(head_dino is not None),
+        "gpu_head_detections_redacted": gpu_head_detections_redacted,
         "ocr_blur_enabled": bool(cfg.enable_ocr_blur and ocr_engine is not None),
         "text_regions_blurred": text_regions_blurred,
         "heal_passes": heal_passes,

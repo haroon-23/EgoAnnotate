@@ -18,6 +18,7 @@ COMMERCIAL_PERMISSIVE_LICENSES = frozenset(
         "CC0-1.0",
         "Unlicense",
         "Internal-Math",
+        "NVIDIA-Open-Model-License",
     }
 )
 

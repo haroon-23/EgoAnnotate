@@ -169,6 +169,38 @@ def optimize_pose_graph_bundle_adjustment(
     }
 
 
+def _run_live_vipe_long(
+    video_path: _Path,
+    *,
+    depth_prior: str = "moge2_mit",
+    timeout_s: int = 900,
+) -> _Path | None:
+    """Invoke live NVIDIA ViPE-Long (`metrictrail` / `pose_only_long`) with MIT MoGe-2 depth prior."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    assert_vipe_commercial_clean(depth_prior)
+    vipe_bin = shutil.which("vipe")
+    if not vipe_bin:
+        return None
+    out_dir = _Path(tempfile.mkdtemp(prefix="ego_vipe_long_"))
+    cmd = [
+        vipe_bin,
+        "infer",
+        str(video_path),
+        "--pipeline",
+        "metrictrail",
+        "--output",
+        str(out_dir),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    if res.returncode != 0:
+        return None
+    cands = sorted(out_dir.rglob("*pose*.npz")) or sorted(out_dir.rglob("*.npz"))
+    return cands[0] if cands else None
+
+
 def run_gpu_metric_slam_or_pgo(
     frames: list[FrameAnnotation],
     scale_prov: ScaleProvenance,
@@ -177,19 +209,32 @@ def run_gpu_metric_slam_or_pgo(
     requested_backend: str = "dpvo_mit",
     dt_s: float = 1.0 / 30.0,
     vipe_pose_sidecar: Any = None,
+    video_path: Any = None,
 ) -> dict[str, Any]:
     """Execute ViPE-Long / DPVO when installed or sidecar-supplied; otherwise refine VO with SE(3) pose-graph BA."""
     if vipe_pose_sidecar is not None and _Path(vipe_pose_sidecar).exists():
         vipe_res = load_vipe_pose_sidecar(frames, _Path(vipe_pose_sidecar), dt_s=dt_s)
         vipe_res["requested_backend"] = requested_backend
+        vipe_res["vipe_executed_live"] = False
         if scale_prov.scale_uncertainty_pct > 2.5:
             scale_prov.scale_uncertainty_pct = round(max(2.5, float(scale_prov.scale_uncertainty_pct) * 0.85), 2)
         return vipe_res
     if requested_backend == "vipe_apache" and has_vipe_backend():
         assert_vipe_commercial_clean("moge2_mit")
+        if video_path is not None and _Path(video_path).exists():
+            vipe_npz = _run_live_vipe_long(_Path(video_path), depth_prior="moge2_mit")
+            if vipe_npz is not None and vipe_npz.exists():
+                vipe_res = load_vipe_pose_sidecar(frames, vipe_npz, dt_s=dt_s)
+                vipe_res["requested_backend"] = requested_backend
+                vipe_res["vipe_runtime_detected"] = True
+                vipe_res["vipe_executed_live"] = True
+                if scale_prov.scale_uncertainty_pct > 2.5:
+                    scale_prov.scale_uncertainty_pct = round(max(2.5, float(scale_prov.scale_uncertainty_pct) * 0.85), 2)
+                return vipe_res
         pgo = optimize_pose_graph_bundle_adjustment(frames, loop_edges, dt_s=dt_s)
-        pgo["backend"] = "vipe_apache"
         pgo["vipe_runtime_detected"] = True
+        pgo["vipe_executed_live"] = False
+        pgo["requested_backend"] = requested_backend
         return pgo
     if requested_backend == "dpvo_mit" and has_dpvo_backend():
         # DPVO Python runtime detected; refine pose graph on top of tracked frames and report active backend

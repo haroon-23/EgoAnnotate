@@ -26,11 +26,12 @@ DISALLOWED_COMMERCIAL_TOKENS = (
     "vggt",
     "yolo-world",
     "sam3",
+    "unik3d",
 )
 
 
 class RuntimeConfig(BaseModel):
-    profile: Literal["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean"] = "auto"
+    profile: Literal["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean", "gpu_v5_sota"] = "auto"
     device: Literal["auto", "cpu", "cuda"] = "auto"
     mixed_precision: Literal["fp32", "fp16", "bf16"] = "fp32"
     num_workers: int = Field(default=2, ge=1, le=64)
@@ -97,6 +98,8 @@ class GeometryConfig(BaseModel):
     vo_resize_width: int = Field(default=640, ge=160, le=1920)
     depth_sample_stride: int = Field(default=5, ge=1, le=60)
     calibration_yaml: str | None = None
+    calibration_json: str | None = None
+    require_calibrated_intrinsics: bool = False
     metric_depth_path: str | None = None
     imu_path: str | None = None
 
@@ -180,6 +183,7 @@ class ExportConfig(BaseModel):
 
 class PrivacyConfig(BaseModel):
     enable_face_blur: bool = True
+    enable_gpu_head_blur: bool = False
     enable_ocr_blur: bool = False
     strip_audio: bool = True
     verify_zero_unblurred_faces: bool = True
@@ -268,7 +272,7 @@ def load_config(
         cfg.runtime.device = "cuda" if has_cuda_gpu() else "cpu"
     import os as _os
     env_tier = _os.environ.get("EGOANNOTATE_EXPORT_TIER", "").strip().lower()
-    if env_tier in ("minimal", "standard", "full"):
+    if env_tier in ("train_only", "qa_sample", "minimal", "standard", "full"):
         apply_export_tier(cfg, env_tier)
     if _os.environ.get("EGOANNOTATE_STRICT_NO_FALLBACK", "").strip() in ("1", "true", "yes"):
         cfg.runtime.fail_on_degradation = True
@@ -276,9 +280,25 @@ def load_config(
 
 
 def apply_export_tier(cfg: PipelineConfig, tier: str = "full") -> PipelineConfig:
-    """Configure output footprint tier: minimal (LeRobot v3 + card), standard (+MCAP/replay/gates), or full."""
+    """Configure output footprint tier: train_only (max throughput), qa_sample, minimal, standard, or full."""
     t = str(tier).strip().lower()
-    if t == "minimal":
+    if t == "train_only":
+        cfg.export.formats = ["lerobot_v3"]
+        cfg.export.export_robot_replay = False
+        cfg.export.emit_gate_artifacts = False
+        cfg.export.render_qa_overlay = False
+        cfg.export.export_3d_viewer = False
+        cfg.export.generate_html_report = False
+        cfg.export.generate_dataset_card = True
+    elif t == "qa_sample":
+        cfg.export.formats = ["lerobot_v3"]
+        cfg.export.export_robot_replay = False
+        cfg.export.emit_gate_artifacts = True
+        cfg.export.render_qa_overlay = True
+        cfg.export.export_3d_viewer = False
+        cfg.export.generate_html_report = True
+        cfg.export.generate_dataset_card = True
+    elif t == "minimal":
         cfg.export.formats = ["lerobot_v3"]
         cfg.export.export_robot_replay = False
         cfg.export.emit_gate_artifacts = False
@@ -289,5 +309,5 @@ def apply_export_tier(cfg: PipelineConfig, tier: str = "full") -> PipelineConfig
         cfg.export.emit_gate_artifacts = True
         cfg.export.generate_dataset_card = True
     elif t != "full":
-        raise ValueError(f"Unknown export tier '{tier}' (expected minimal, standard, or full)")
+        raise ValueError(f"Unknown export tier '{tier}' (expected train_only, qa_sample, minimal, standard, or full)")
     return cfg

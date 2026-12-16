@@ -21,6 +21,8 @@ from src.egoannotate.registry import REGISTRY
 _PLUGIN_MODULES = (
     "src.egoannotate.geometry_world",
     "src.egoannotate.slam_gpu",
+    "src.egoannotate.perception_hands_egohand",
+    "src.egoannotate.v2a_groot_harness",
     "src.egoannotate.gpu_backends_v4",
     "src.egoannotate.perception_hands",
     "src.egoannotate.perception_hands_rtmw",
@@ -56,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--imu", type=Path, default=None, help="Optional synchronized hardware IMU CSV/JSONL stream.")
     p_run.add_argument("--consent-manifest", type=Path, default=None, help="DPDP/GDPR consent manifest JSON.")
     p_run.add_argument("--episode-id", default=None)
-    p_run.add_argument("--export-tier", default="full", choices=["minimal", "standard", "full"])
+    p_run.add_argument("--export-tier", default="full", choices=["train_only", "qa_sample", "minimal", "standard", "full"])
     p_run.add_argument("--strict-no-fallback", action="store_true")
     p_run.add_argument("--no-qa", action="store_true")
 
@@ -78,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bgpu.add_argument("--max-gpus", type=int, default=None)
     p_bgpu.add_argument("--shard-lerobot", action="store_true")
     p_bgpu.add_argument("--consent-manifest", type=Path, default=None)
-    p_bgpu.add_argument("--export-tier", default="full", choices=["minimal", "standard", "full"])
+    p_bgpu.add_argument("--export-tier", default="full", choices=["train_only", "qa_sample", "minimal", "standard", "full"])
     p_bgpu.add_argument("--stage-major", action="store_true")
     p_bgpu.add_argument("--max-clip-s", type=float, default=None)
     p_bgpu.add_argument("--strict-no-fallback", action="store_true")
@@ -144,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sy.add_argument("local_dir", type=Path); p_sy.add_argument("--dest", required=True); p_sy.add_argument("--dry-run", action="store_true")
     p_gv2 = sub.add_parser("export-groot-v2", help="Losslessly bridge a LeRobot v3.0 dataset into GR00T N1.7 v2.1 layout.")
     p_gv2.add_argument("lerobot_v3_dir", type=Path); p_gv2.add_argument("--out", type=Path, required=True)
+    p_v2a = sub.add_parser("v2a-benchmark", help="Run visuomotor Video-to-Action chunking benchmark & emit GR00T N1.7 training bundle.")
+    p_v2a.add_argument("lerobot_v3_dir", type=Path); p_v2a.add_argument("--out", type=Path, required=True)
+    p_v2a.add_argument("--backend", default="local_v2a_chunk", choices=("local_v2a_chunk", "groot_n17"))
+    p_v2a.add_argument("--epochs", type=int, default=8); p_v2a.add_argument("--horizon", type=int, default=16)
     p_urdf = sub.add_parser("onboard-urdf", help="Audit any customer robot URDF, emit embodiment YAML & certify via 240 Hz PyBullet.")
     p_urdf.add_argument("urdf_path", type=Path); p_urdf.add_argument("--name", default=None)
     p_urdf.add_argument("--out-yaml", type=Path, default=None); p_urdf.add_argument("--table-z", type=float, default=0.0)
@@ -180,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             imu_path=args.imu,
             consent_manifest_path=args.consent_manifest,
             episode_id=args.episode_id,
-            generate_qa_artifacts=(not args.no_qa) and (args.export_tier != "minimal"),
+            generate_qa_artifacts=(not args.no_qa) and (args.export_tier not in ("minimal", "train_only")),
         )
         finally:
             if _prev_tier is None:
@@ -330,6 +336,11 @@ def main(argv: list[str] | None = None) -> int:
         from src.egoannotate.urdf_onboarding import onboard_custom_urdf
         res = onboard_custom_urdf(args.urdf_path, embodiment_name=args.name, out_yaml=args.out_yaml, table_z_m=args.table_z)
         print(json.dumps(res, indent=2)); return 0 if res["onboard_certified"] else 1
+    if args.command == "v2a-benchmark":
+        from src.egoannotate.v2a_groot_harness import run_v2a_benchmark
+        rep = run_v2a_benchmark(args.lerobot_v3_dir, args.out, backend=args.backend, epochs=args.epochs, horizon=args.horizon)
+        print(json.dumps(rep, indent=2))
+        return 0 if rep.get("benchmark_passed") else 1
     if args.command == "audit-bundle":
         from src.egoannotate.audit_bundle import generate_audit_bundle
         cert = generate_audit_bundle(args.target_dir, gold_json=args.gold, labels_csv=args.labels_csv, commercial_strict=args.commercial_strict, run_smoke_train=args.smoke_train)

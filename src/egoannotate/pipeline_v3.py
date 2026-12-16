@@ -739,7 +739,25 @@ class EgoAnnotateV3Pipeline:
         if cached is not None:
             frames, scale_prov, sparse_pts = cached
         else:
+            use_egohand = self.cfg.perception.hand_backend == "egohand_soma_apache"
             use_rtmw = self.cfg.perception.hand_backend == "rtmw_133_apache"
+            egohand_tracker: Any | None = None
+            if use_egohand:
+                from src.egoannotate.perception_hands_egohand import EgoHandSOMAHandTracker
+
+                ego_sc = next(
+                    (c for c in (v_path.with_suffix(".egohand.npz"), v_path.parent / f"{v_path.stem}_egohand.npz") if c.exists()),
+                    None,
+                )
+                egohand_tracker = EgoHandSOMAHandTracker(
+                    self.cfg.perception,
+                    reader.intrinsics,
+                    self.cfg.geometry.assumed_palm_width_m,
+                    device=self.cfg.runtime.device,
+                    sidecar_npz=ego_sc,
+                    calibration_json=self.cfg.geometry.calibration_json,
+                )
+                hand_backend_used = egohand_tracker.backend_used
             rtmw_tracker: RTMWWholeBodyHandTracker | None = (
                 RTMWWholeBodyHandTracker(
                     self.cfg.perception,
@@ -754,7 +772,7 @@ class EgoAnnotateV3Pipeline:
                 hand_backend_used = rtmw_tracker.backend_used
             hand_tracker = (
                 None
-                if use_rtmw
+                if (use_rtmw or use_egohand)
                 else MediaPipeHandTracker(
                     self.cfg.perception,
                     reader.intrinsics,
@@ -792,7 +810,17 @@ class EgoAnnotateV3Pipeline:
                         from src.egoannotate.geometry_world import build_dynamic_hand_mask
                         dyn_mask = build_dynamic_hand_mask(fr.shape[:2], frames[-1].left_hand, frames[-1].right_hand) if frames else None
                         cam_pose = vo.step(fr, fi, chunk.chunk_id, dt_s, dynamic_mask=dyn_mask)
-                        if rtmw_tracker is not None:
+                        if egohand_tracker is not None:
+                            lh, rh = egohand_tracker.process_frame(fr, ts)
+                            body = (
+                                body_tracker.process_frame(fr)
+                                if (
+                                    body_tracker is not None
+                                    and fi % self.cfg.perception.body_sample_stride == 0
+                                )
+                                else None
+                            )
+                        elif rtmw_tracker is not None:
                             lh, rh, body = rtmw_tracker.process_frame(fr, ts)
                         else:
                             assert hand_tracker is not None
@@ -831,6 +859,8 @@ class EgoAnnotateV3Pipeline:
                                 flush=True,
                             )
             finally:
+                if egohand_tracker is not None:
+                    egohand_tracker.close()
                 if rtmw_tracker is not None:
                     rtmw_tracker.close()
                 if hand_tracker is not None:
@@ -846,7 +876,7 @@ class EgoAnnotateV3Pipeline:
             from src.egoannotate.slam_gpu import LoopClosureEdge, run_gpu_metric_slam_or_pgo
             lc_edges = [LoopClosureEdge(src_frame=s_i, dst_frame=d_i, rel_pos_world_m=rel_p) for s_i, d_i, rel_p in getattr(vo, "loop_closure_edges", [])]
             vipe_sc = next((c for c in (v_path.with_suffix(".vipe.npz"), v_path.parent / f"{v_path.stem}_vipe.npz") if c.exists()), None)
-            slam_metrics = run_gpu_metric_slam_or_pgo(frames, scale_prov, lc_edges, requested_backend=str(self.cfg.geometry.vo_backend), dt_s=dt_s, vipe_pose_sidecar=vipe_sc)
+            slam_metrics = run_gpu_metric_slam_or_pgo(frames, scale_prov, lc_edges, requested_backend=str(self.cfg.geometry.vo_backend), dt_s=dt_s, vipe_pose_sidecar=vipe_sc, video_path=v_path)
             if self.cfg.geometry.metric_depth_path:
                 fuse_metric_depth_stream(
                     frames,

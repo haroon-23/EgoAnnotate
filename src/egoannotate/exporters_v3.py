@@ -429,6 +429,13 @@ def export_lerobot_v3(
         "robot_type": "embodiment_agnostic_human_ego",
         "coordinate_frame": "world_z_up_metric_meters",
         "depth_provenance": ir.scale_provenance.depth_provenance,
+        "timestamp_cadence": (
+            lambda _ts, _dt: {
+                "expected_dt_s": round(_dt, 6),
+                "max_jitter_s": round(float(np.max(np.abs(np.diff(_ts) - _dt))), 6) if len(_ts) >= 2 else 0.0,
+                "within_lerobot_tolerance": bool((float(np.max(np.abs(np.diff(_ts) - _dt))) if len(_ts) >= 2 else 0.0) <= 0.0005),
+            }
+        )(np.asarray([float(fr.timestamp_s) for fr in ir.frames], dtype=np.float64), 1.0 / max(float(ir.video.processing_fps), 1e-6)),
         "total_episodes": 1,
         "total_frames": n,
         "total_tasks": len(tasks_list),
@@ -597,9 +604,13 @@ def export_lerobot_v3(
         (meta_dir / "modality.json").write_text(json.dumps(modality_json, indent=2), encoding="utf-8")
 
     from src.egoannotate.groot_bridge import write_relative_stats_json
+    from src.egoannotate.v2a_groot_harness import build_multichannel_annotations
     write_relative_stats_json(lr_root, horizon=16)
+    mc_path = meta_dir / "multichannel_annotations.json"
+    mc_path.write_text(json.dumps(build_multichannel_annotations(ir), indent=2), encoding="utf-8")
 
     return {
+        "multichannel_annotations_json": str(mc_path),
         "root": str(lr_root),
         "parquet": str(parquet_path),
         "video": str(mp4_path),

@@ -20,7 +20,7 @@ perception:
   segmenter_backend: sam21_apache
   hand_min_detection_conf: 0.35
   hand_min_tracking_conf: 0.5
-  max_num_hands: 2
+  max_num_hands: 4
   enable_upper_body: true
   body_sample_stride: 1
   smoothing_method: one_euro
