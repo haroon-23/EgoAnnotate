@@ -291,7 +291,7 @@ def apply_export_tier(cfg: PipelineConfig, tier: str = "full") -> PipelineConfig
         cfg.export.generate_html_report = False
         cfg.export.generate_dataset_card = True
     elif t == "qa_sample":
-        cfg.export.formats = ["lerobot_v3"]
+        cfg.export.formats = ["lerobot_v3", "parquet_json"]
         cfg.export.export_robot_replay = False
         cfg.export.emit_gate_artifacts = True
         cfg.export.render_qa_overlay = True
