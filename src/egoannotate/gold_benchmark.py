@@ -17,8 +17,16 @@ def build_pipeline_eval_view(episode_dir: Path) -> dict[str, Any]:
     ev_p = ep_dir / "pipeline_eval_view.json"
     if ev_p.exists():
         try:
+            import hashlib
             existing = json.loads(ev_p.read_text(encoding="utf-8"))
-            if existing.get("provenance") and existing.get("frames"):
+            prov = existing.get("provenance") or {}
+            rep_p = ep_dir / "run_report.json"
+            ann_p_chk = ep_dir / "annotations.json"
+            fresh_mtime = (not rep_p.exists()) or (ev_p.stat().st_mtime + 1.0 >= rep_p.stat().st_mtime)
+            ann_ok = True
+            if ann_p_chk.exists() and prov.get("annotations_sha256"):
+                ann_ok = hashlib.sha256(ann_p_chk.read_bytes()).hexdigest() == str(prov["annotations_sha256"])
+            if prov and existing.get("frames") and fresh_mtime and ann_ok:
                 if "image_size_wh" not in existing and existing.get("image_size"):
                     existing["image_size_wh"] = existing["image_size"]
                 if "image_size" not in existing and existing.get("image_size_wh"):

@@ -125,12 +125,23 @@ def generate_audit_bundle(
     }
     git_sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False, cwd=str(root)).stdout.strip() or "unknown"
 
+    smoke = (checks.get("policy_gate") or {}).get("policy_smoke")
+    if isinstance(smoke, dict) and isinstance(smoke.get("parquet"), str):
+        try:
+            smoke["parquet"] = str(Path(smoke["parquet"]).resolve().relative_to(tdir))
+        except Exception:
+            smoke["parquet"] = Path(smoke["parquet"]).name
+    try:
+        target_label = str(tdir.relative_to(root))
+    except ValueError:
+        target_label = tdir.name
+
     overall_ok = len(hard_failures) == 0
     cert = {
         "schema": "egoannotate_audit_certificate_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "git_sha": git_sha,
-        "target_dir": str(tdir),
+        "target_dir": target_label,
         "automated_audit_passed": overall_ok,
         "hard_failures": hard_failures,
         "degradation_count": len(degradations),

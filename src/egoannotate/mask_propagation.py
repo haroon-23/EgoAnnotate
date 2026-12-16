@@ -14,7 +14,10 @@ from src.egoannotate.schemas import FrameAnnotation
 
 def has_sam2_video_predictor() -> bool:
     """Return True if Meta SAM 2.1 VideoPredictor and CUDA are installed."""
-    if importlib.util.find_spec("sam2") is None or importlib.util.find_spec("sam2.build_sam") is None:
+    try:
+        if importlib.util.find_spec("sam2") is None or importlib.util.find_spec("sam2.build_sam") is None:
+            return False
+    except Exception:
         return False
     try:
         import torch

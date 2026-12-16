@@ -213,9 +213,12 @@ def run_policy_training_smoke(
             ((epoch_losses[0] - epoch_losses[-1]) / max(epoch_losses[0], 1e-8)) * 100.0, 2
         ),
         "loss_decreased": bool(epoch_losses[-1] < epoch_losses[0]),
+        "train_loss_decreased": bool(epoch_losses[-1] < epoch_losses[0]),
+        "val_loss_decreased": bool(val_final_loss < val_init_loss),
         "non_trivial_learning": bool(
             ((epoch_losses[0] - epoch_losses[-1]) / max(epoch_losses[0], 1e-8)) >= 0.05
         ),
+        "val_non_trivial_learning": bool(val_drop_pct >= 5.0),
         "finite_predictions": finite_pred,
         "epoch_losses": epoch_losses,
     }

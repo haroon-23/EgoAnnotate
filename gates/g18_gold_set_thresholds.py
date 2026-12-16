@@ -131,8 +131,13 @@ def main():
     g = (gold.get("episodes") or {}).get(eid) or (gold.get("episodes") or {}).get(ep.name)
     if g is None:
         r.check(f"episode '{eid}' present in gold set", False, "episode not measured", warn=a.allow_missing_episode); return r.finish(a.json_out)
-    size = g.get("image_size") or g.get("image_size_wh") or view.get("image_size") or view.get("image_size_wh"); r.check("image_size known", bool(size), str(size))
-    if not size: return r.finish(a.json_out)
+    g_size = g.get("image_size") or g.get("image_size_wh")
+    v_size = view.get("image_size") or view.get("image_size_wh")
+    size = g_size or v_size
+    size_valid = isinstance(size, (list, tuple)) and len(size) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in size)
+    sizes_match = (not g_size) or (not v_size) or ([int(g_size[0]), int(g_size[1])] == [int(v_size[0]), int(v_size[1])])
+    r.check("image_size known", bool(size_valid and sizes_match), f"gold={g_size} view={v_size}")
+    if not (size_valid and sizes_match): return r.finish(a.json_out)
     h = eval_hands(g, view, size, T); c = eval_contact(g, view); b = eval_boundaries(g, view, T["boundary_tol_s"]); cap = eval_captions(g, view); hd = eval_heads(g, ep, T)
     r.info.update(hands=h, contact=c, boundaries=b, captions=cap, heads=hd)
 

@@ -447,6 +447,80 @@ def _detect_face_boxes_split(
     return mp_boxes, haar_boxes
 
 
+def _detect_face_boxes_enhanced(
+    bgr: np.ndarray,
+    det_full: Any,
+    det_short: Any | None = None,
+    *,
+    include_tilted: bool = True,
+    include_upper_tiles: bool = True,
+) -> list[tuple[int, int, int, int]]:
+    """Multi-pass BlazeFace detector: full-range + short-range + tilted (+/-22 deg) + upper-frame zoom tiles."""
+    h, w = bgr.shape[:2]
+    frame_area = float(max(w * h, 1))
+    merged: list[tuple[int, int, int, int]] = []
+
+    def _add_box(bx: tuple[int, int, int, int]) -> None:
+        x1, y1, x2, y2 = max(0, bx[0]), max(0, bx[1]), min(w, bx[2]), min(h, bx[3])
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 8 or bh < 8 or (bw * bh) / frame_area > 0.25:
+            return
+        cand = (x1, y1, x2, y2)
+        for i, prev in enumerate(merged):
+            if _boxes_iou(cand, prev) >= 0.35:
+                merged[i] = (min(prev[0], x1), min(prev[1], y1), max(prev[2], x2), max(prev[3], y2))
+                return
+        merged.append(cand)
+
+    mp_full, _ = _detect_face_boxes_split(bgr, det_full, [], None, also_fullres_mp=True)
+    for bx in mp_full:
+        _add_box(bx)
+
+    if det_short is not None:
+        mp_short, _ = _detect_face_boxes_split(bgr, det_short, [], None, also_fullres_mp=False)
+        for bx in mp_short:
+            _add_box(bx)
+
+    if include_tilted and det_full is not None and min(w, h) >= 96:
+        sc = 720.0 / float(w) if w > 720 else 1.0
+        rw, rh = max(64, int(round(w * sc))), max(64, int(round(h * sc)))
+        small = cv2.resize(bgr, (rw, rh), interpolation=cv2.INTER_LINEAR) if sc < 0.999 else bgr
+        center = (rw * 0.5, rh * 0.5)
+        inv_sc = 1.0 / sc
+        for angle in (-22.0, 22.0):
+            rot_m = cv2.getRotationMatrix2D(center, angle, 1.0)
+            rot_img = cv2.warpAffine(small, rot_m, (rw, rh), borderMode=cv2.BORDER_REPLICATE)
+            inv_m = cv2.invertAffineTransform(rot_m)
+            res = det_full.process(cv2.cvtColor(rot_img, cv2.COLOR_BGR2RGB))
+            for d in res.detections or []:
+                bb = d.location_data.relative_bounding_box
+                rx1, ry1 = bb.xmin * rw, bb.ymin * rh
+                rx2, ry2 = (bb.xmin + bb.width) * rw, (bb.ymin + bb.height) * rh
+                corners = np.array([[rx1, ry1, 1.0], [rx2, ry1, 1.0], [rx2, ry2, 1.0], [rx1, ry2, 1.0]], dtype=np.float64)
+                orig = (corners @ inv_m.T) * inv_sc
+                _add_box((int(np.floor(orig[:, 0].min())), int(np.floor(orig[:, 1].min())), int(np.ceil(orig[:, 0].max())), int(np.ceil(orig[:, 1].max()))))
+
+    if include_upper_tiles and det_full is not None and w >= 640 and h >= 360:
+        ty2 = int(round(h * 0.72))
+        tile_specs = ((0, 0, int(round(w * 0.58)), ty2), (int(round(w * 0.42)), 0, w, ty2))
+        for tx1, ty1, tx2, ty2_ in tile_specs:
+            crop = bgr[ty1:ty2_, tx1:tx2]
+            ch, cw = crop.shape[:2]
+            if cw < 64 or ch < 64:
+                continue
+            res = det_full.process(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+            for d in res.detections or []:
+                bb = d.location_data.relative_bounding_box
+                _add_box((
+                    tx1 + round(bb.xmin * cw),
+                    ty1 + round(bb.ymin * ch),
+                    tx1 + round((bb.xmin + bb.width) * cw),
+                    ty1 + round((bb.ymin + bb.height) * ch),
+                ))
+
+    return merged
+
+
 def _detect_face_boxes_fullres(
     bgr: np.ndarray,
     detector: Any,
@@ -830,14 +904,19 @@ def export_sanitized_mp4(
     assert proc.stdin is not None
 
     face_det = (
-        _get_cached_face_detector(model_selection=1, min_detection_confidence=0.35)
+        _get_cached_face_detector(model_selection=1, min_detection_confidence=0.25)
+        if cfg.enable_face_blur
+        else None
+    )
+    face_det_short = (
+        _get_cached_face_detector(model_selection=0, min_detection_confidence=0.30)
         if cfg.enable_face_blur
         else None
     )
     ocr_engine = _load_optional_ppocr_detector() if cfg.enable_ocr_blur else None
+    active_mp_tracks: list[tuple[tuple[int, int, int, int], int]] = []
     active_mp_boxes: list[tuple[int, int, int, int]] = []
     active_ocr_boxes: list[tuple[int, int, int, int]] = []
-    mp_hold_counter = 0
     ocr_hold_counter = 0
     mp_stride = max(1, detect_stride)
     total_written = 0
@@ -880,18 +959,18 @@ def export_sanitized_mp4(
 
             if face_det is not None:
                 if (total_written % mp_stride) == 0:
-                    mp_found, _ = _detect_face_boxes_split(fr, face_det, [], None)
-                    if mp_found:
-                        active_mp_boxes = mp_found
-                        mp_hold_counter = mp_stride + 2
-                    elif mp_hold_counter > 0:
-                        mp_hold_counter -= 1
-                    else:
-                        active_mp_boxes = []
-                elif mp_hold_counter > 0:
-                    mp_hold_counter -= 1
+                    mp_found = _detect_face_boxes_enhanced(fr, face_det, face_det_short)
+                    hold_ttl = mp_stride + 4
+                    next_tracks: list[tuple[tuple[int, int, int, int], int]] = []
+                    for bx in mp_found:
+                        next_tracks.append((bx, hold_ttl))
+                    for prev_bx, ttl in active_mp_tracks:
+                        if ttl > mp_stride and not any(_boxes_iou(prev_bx, nb) >= 0.25 for nb in mp_found):
+                            next_tracks.append((prev_bx, ttl - mp_stride))
+                    active_mp_tracks = next_tracks
                 else:
-                    active_mp_boxes = []
+                    active_mp_tracks = [(bx, ttl - 1) for bx, ttl in active_mp_tracks if ttl > 1]
+                active_mp_boxes = [bx for bx, _ in active_mp_tracks]
 
                 if active_mp_boxes:
                     frame_blur_px = 0.0
@@ -1066,11 +1145,12 @@ def redact_frames_for_vlm(
     """Return face-redacted copies of sampled keyframes before sending to any local or remote VLM."""
     if not enable_face_blur or not frames_bgr:
         return list(frames_bgr)
-    det = _get_cached_face_detector(model_selection=1, min_detection_confidence=0.35)
+    det = _get_cached_face_detector(model_selection=1, min_detection_confidence=0.25)
+    det_short = _get_cached_face_detector(model_selection=0, min_detection_confidence=0.30)
     out: list[np.ndarray] = []
     for bgr in frames_bgr:
         img = bgr.copy()
-        mp_b, _ = _detect_face_boxes_split(img, det, [], None, also_fullres_mp=True)
+        mp_b = _detect_face_boxes_enhanced(img, det, det_short)
         for bx in mp_b:
             _apply_redaction(img, bx, sigma=32.0, pad=16, mean_blend=0.75)
         out.append(img)

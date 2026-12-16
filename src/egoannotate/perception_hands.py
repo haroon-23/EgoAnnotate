@@ -142,7 +142,7 @@ class MediaPipeHandTracker:
         self.infer_width = int(infer_width)
         self._mp_hands = mp.solutions.hands.Hands(
             static_image_mode=False,
-            max_num_hands=max(int(cfg.max_num_hands), 4),
+            max_num_hands=int(cfg.max_num_hands),
             model_complexity=1,
             min_detection_confidence=cfg.hand_min_detection_conf,
             min_tracking_confidence=cfg.hand_min_tracking_conf,
