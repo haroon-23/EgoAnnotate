@@ -286,21 +286,112 @@ def load_vipe_pose_sidecar(
     *,
     dt_s: float = 1.0 / 30.0,
 ) -> dict[str, Any]:
-    """Fuse precomputed ViPE-Long (`pose_only_long` / `metrictrail`) 4x4 SE(3) poses into Episode frames."""
+    """Fuse precomputed ViPE-Long 4x4 SE(3) poses with metric scale hygiene and full SE(3) entity re-registration."""
+    from src.egoannotate.geometry_world import register_hand_and_objects_to_world
+
     data = np.load(vipe_npz_path)
     key = "data" if "data" in data else ("poses" if "poses" in data else next(iter(data.files)))
     mats = np.asarray(data[key], dtype=np.float64)
     if mats.ndim != 3 or mats.shape[1:] != (4, 4):
         raise ValueError(f"Expected ViPE poses shape (N, 4, 4), got {mats.shape}")
     n = min(len(frames), mats.shape[0])
+    if n == 0:
+        return {"backend": "vipe_apache", "pose_graph_applied": False, "frames_fused": 0, "sidecar": str(vipe_npz_path)}
+
     old_pos = np.array([fr.camera_pose.pos_world_m for fr in frames[:n]], dtype=np.float64)
-    new_pos = mats[:n, :3, 3].copy()
+    old_quats = [np.asarray(fr.camera_pose.quat_xyzw_world, dtype=np.float64) for fr in frames[:n]]
+
+    # Align ViPE trajectory origin and initial heading to frame 0
+    r0_inv = mats[0, :3, :3].T
+    t0 = mats[0, :3, 3].copy()
+    rots = np.einsum("ij,njk->nik", r0_inv, mats[:n, :3, :3])
+    raw_pos = np.einsum("ij,nj->ni", r0_inv, mats[:n, :3, 3] - t0[None, :])
+
+    # Despike single-frame SLAM jumps and enforce physically plausible metric head-camera scale
+    scale_applied = 1.0
+    if n >= 2:
+        diffs = np.diff(raw_pos, axis=0)
+        step_norms = np.linalg.norm(diffs, axis=1)
+        med_step = float(np.median(step_norms))
+        spike_cap = max(0.08, med_step * 6.0)
+        for k in range(len(diffs)):
+            if step_norms[k] > spike_cap and step_norms[k] > 1e-9:
+                diffs[k] = diffs[k] * (spike_cap / step_norms[k])
+        clean_pos = np.vstack([np.zeros((1, 3), dtype=np.float64), np.cumsum(diffs, axis=0)])
+
+        p90_vel = float(np.percentile(np.linalg.norm(np.diff(clean_pos, axis=0), axis=1) / max(dt_s, 1e-4), 90))
+        if p90_vel > 1.2:
+            old_p90_vel = float(np.percentile(np.linalg.norm(np.diff(old_pos, axis=0), axis=1) / max(dt_s, 1e-4), 90))
+            target_p90_vel = float(np.clip(old_p90_vel, 0.15, 0.65)) if old_p90_vel > 0.02 else 0.35
+            scale_applied = target_p90_vel / p90_vel
+            clean_pos = clean_pos * scale_applied
+        new_pos = clean_pos + old_pos[0:1]
+    else:
+        new_pos = old_pos.copy()
+
+    inv_dt = 1.0 / max(float(dt_s), 1e-4)
+    prev_lh: np.ndarray | None = None
+    prev_rh: np.ndarray | None = None
+    prev_obj: dict[int, np.ndarray] = {}
     for i in range(n):
-        q = Rotation.from_matrix(mats[i, :3, :3]).as_quat()
-        frames[i].camera_pose.quat_xyzw_world = [round(float(v), 6) for v in q]
-        frames[i].camera_pose.tracking_ok = True
-    _reproject_world_entities_from_camera_delta(frames[:n], old_pos, new_pos, dt_s=dt_s)
-    return {"backend": "vipe_apache", "pose_graph_applied": True, "frames_fused": n, "sidecar": str(vipe_npz_path)}
+        fr = frames[i]
+        r_new = rots[i]
+        q_new = Rotation.from_matrix(r_new).as_quat()
+        r_old = Rotation.from_quat(old_quats[i]).as_matrix()
+        t_old = old_pos[i]
+        t_new = new_pos[i]
+
+        fr.camera_pose.pos_world_m = [round(float(v), 5) for v in t_new]
+        fr.camera_pose.quat_xyzw_world = [round(float(v), 6) for v in q_new]
+        fr.camera_pose.tracking_ok = True
+        if i > 0:
+            lin_v = (new_pos[i] - new_pos[i - 1]) * inv_dt
+            fr.camera_pose.lin_vel_world_mps = [round(float(v), 4) for v in lin_v]
+            ang_v = Rotation.from_matrix(rots[i - 1].T @ r_new).as_rotvec() * inv_dt
+            fr.camera_pose.ang_vel_world_radps = [round(float(v), 4) for v in ang_v]
+
+        # Re-register hands from camera-frame 3D landmarks when available
+        if fr.left_hand.detected and fr.left_hand.landmarks_3d_cam_m:
+            prev_lh = register_hand_and_objects_to_world(fr.camera_pose, fr.left_hand, prev_lh, dt_s)
+        elif fr.left_hand.detected:
+            wp = np.asarray(fr.left_hand.wrist_pos_world_m, dtype=np.float64) + (t_new - t_old)
+            fr.left_hand.wrist_pos_world_m = [round(float(v), 5) for v in wp]
+            if prev_lh is not None:
+                v = (wp - prev_lh) * inv_dt
+                spd = float(np.linalg.norm(v))
+                if spd > 4.5:
+                    v = v * (4.5 / spd)
+                fr.left_hand.wrist_vel_world_mps = [round(float(x), 4) for x in v]
+            prev_lh = wp
+
+        if fr.right_hand.detected and fr.right_hand.landmarks_3d_cam_m:
+            prev_rh = register_hand_and_objects_to_world(fr.camera_pose, fr.right_hand, prev_rh, dt_s)
+        elif fr.right_hand.detected:
+            wp = np.asarray(fr.right_hand.wrist_pos_world_m, dtype=np.float64) + (t_new - t_old)
+            fr.right_hand.wrist_pos_world_m = [round(float(v), 5) for v in wp]
+            if prev_rh is not None:
+                v = (wp - prev_rh) * inv_dt
+                spd = float(np.linalg.norm(v))
+                if spd > 4.5:
+                    v = v * (4.5 / spd)
+                fr.right_hand.wrist_vel_world_mps = [round(float(x), 4) for x in v]
+            prev_rh = wp
+
+        for obj in fr.objects:
+            p_cam = r_old.T @ (np.asarray(obj.pos_world_m, dtype=np.float64) - t_old)
+            p_w = r_new @ p_cam + t_new
+            vel = (p_w - prev_obj[obj.track_id]) * inv_dt if obj.track_id in prev_obj else np.zeros(3)
+            prev_obj[obj.track_id] = p_w
+            obj.pos_world_m = [round(float(v), 5) for v in p_w]
+            obj.vel_world_mps = [round(float(v), 4) for v in vel]
+
+    return {
+        "backend": "vipe_apache",
+        "pose_graph_applied": True,
+        "frames_fused": n,
+        "vipe_scale_applied": round(float(scale_applied), 5),
+        "sidecar": str(vipe_npz_path),
+    }
 
 
 @register_backend(

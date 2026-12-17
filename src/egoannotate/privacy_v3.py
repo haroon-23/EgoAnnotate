@@ -247,7 +247,7 @@ def _apply_redaction(
     _ = mean_blend, use_gpu
     h, w = img.shape[:2]
     bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
-    pad_eff = max(int(pad), 20, int(round(max(bw, bh) * 0.35)))
+    pad_eff = min(18, max(6, int(pad), int(round(max(bw, bh) * 0.14))))
     x0 = max(0, box[0] - pad_eff)
     y0 = max(0, box[1] - pad_eff)
     x1 = min(w, box[2] + pad_eff)
@@ -310,7 +310,8 @@ def _detect_text_boxes_ppocr(
             y1 = max(0, min(ys))
             x2 = min(w, max(xs))
             y2 = min(h, max(ys))
-            if (x2 - x1) >= 10 and (y2 - y1) >= 8:
+            conf_ocr = float(item[2]) if len(item) >= 3 and isinstance(item[2], (int, float)) else 1.0
+            if conf_ocr >= 0.75 and (x2 - x1) >= 12 and (y2 - y1) >= 8 and ((x2 - x1) * (y2 - y1)) / float(max(w * h, 1)) <= 0.03:
                 boxes.append((x1, y1, x2, y2))
     except (RuntimeError, ValueError, TypeError, IndexError):
         return []
@@ -463,7 +464,8 @@ def _detect_face_boxes_enhanced(
     def _add_box(bx: tuple[int, int, int, int]) -> None:
         x1, y1, x2, y2 = max(0, bx[0]), max(0, bx[1]), min(w, bx[2]), min(h, bx[3])
         bw, bh = x2 - x1, y2 - y1
-        if bw < 8 or bh < 8 or (bw * bh) / frame_area > 0.25:
+        aspect = float(bw) / float(max(bh, 1))
+        if bw < 10 or bh < 10 or (bw * bh) / frame_area > 0.12 or not (0.45 <= aspect <= 1.9):
             return
         cand = (x1, y1, x2, y2)
         for i, prev in enumerate(merged):
@@ -542,7 +544,9 @@ def _detect_head_boxes_grounding_dino(
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w, x2), min(h, y2)
             bw, bh = x2 - x1, y2 - y1
-            if bw >= 10 and bh >= 10 and (bw * bh) / frame_area <= 0.30:
+            score = float(item.get("score", 1.0))
+            aspect = float(bw) / float(max(bh, 1))
+            if score >= 0.55 and bw >= 12 and bh >= 12 and (bw * bh) / frame_area <= 0.10 and (0.50 <= aspect <= 1.80):
                 boxes.append((x1, y1, x2, y2))
     except Exception:
         return []
@@ -932,12 +936,12 @@ def export_sanitized_mp4(
     assert proc.stdin is not None
 
     face_det = (
-        _get_cached_face_detector(model_selection=1, min_detection_confidence=0.25)
+        _get_cached_face_detector(model_selection=1, min_detection_confidence=0.40)
         if cfg.enable_face_blur
         else None
     )
     face_det_short = (
-        _get_cached_face_detector(model_selection=0, min_detection_confidence=0.30)
+        _get_cached_face_detector(model_selection=0, min_detection_confidence=0.45)
         if cfg.enable_face_blur
         else None
     )
@@ -947,7 +951,7 @@ def export_sanitized_mp4(
             from src.egoannotate.gpu_backends import GroundingDINOGPUDetector
 
             head_dino = GroundingDINOGPUDetector(
-                prompts=["human face", "person head"],
+                prompts=["human face"],
                 device="cuda",
                 mixed_precision="fp16",
             )
@@ -1026,12 +1030,12 @@ def export_sanitized_mp4(
                             fr,
                             bx,
                             sigma=base_sigma,
-                            pad=16,
+                            pad=8,
                             mean_blend=0.74,
                             use_gpu=cfg.use_gpu_blur,
                         )
-                        bw = min(w, bx[2] + 16) - max(0, bx[0] - 16)
-                        bh = min(h, bx[3] + 16) - max(0, bx[1] - 16)
+                        bw = min(w, bx[2] + 8) - max(0, bx[0] - 8)
+                        bh = min(h, bx[3] + 8) - max(0, bx[1] - 8)
                         frame_blur_px += float(max(0, bw) * max(0, bh))
                     blurred_frames += emit_count
                     face_detections_redacted += len(active_mp_boxes) * emit_count

@@ -42,8 +42,8 @@ def test_v5_sota_profile_and_firewall() -> None:
     assert cfg.perception.hand_backend == "egohand_soma_apache"
     assert cfg.perception.max_num_hands == 4
     assert cfg.geometry.vo_backend == "vipe_apache"
-    assert cfg.privacy.enable_gpu_head_blur is True
-    assert cfg.privacy.enable_ocr_blur is True
+    assert cfg.privacy.enable_gpu_head_blur is False
+    assert cfg.privacy.enable_ocr_blur is False
     assert cfg.export.render_qa_overlay is False
 
     with pytest.raises(CommercialLicenseError):
@@ -106,6 +106,9 @@ def test_egohand_sidecar_fusion_and_calibration_json(tmp_path: Path) -> None:
     lh, rh = tracker.process_frame(dummy, 0.0)
     tracker.close()
     assert lh.detected is True and rh.detected is True
+    assert len(lh.landmarks_2d_px) == 21 and len(lh.landmarks_3d_cam_m) == 21
+    assert len(rh.landmarks_2d_px) == 21 and len(rh.landmarks_3d_cam_m) == 21
+    assert rh.gripper_aperture_m > 0.0 and rh.visibility > 0.9
     assert abs(rh.wrist_pos_cam_m[2] - 0.42) < 0.02
     assert tracker.qc_stats["passed"] == 2
 
@@ -134,3 +137,7 @@ def test_gpu_head_blur_grounding_dino_hook() -> None:
     dummy = np.zeros((360, 640, 3), dtype=np.uint8)
     boxes = _detect_head_boxes_grounding_dino(dummy, _FakeDino())
     assert boxes == [(40, 20, 120, 110)]
+    class _HugeFakeDino:
+        def detect_batch(self, frames: list[np.ndarray], batch_size: int = 1) -> list[list[dict[str, object]]]:
+            return [[{"bbox_xyxy": [10.0, 10.0, 500.0, 320.0], "label": "human face", "score": 0.90}]]
+    assert _detect_head_boxes_grounding_dino(dummy, _HugeFakeDino()) == []

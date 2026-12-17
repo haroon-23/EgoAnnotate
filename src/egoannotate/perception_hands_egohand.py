@@ -203,32 +203,47 @@ def _hand_state_from_cam3d(
     conf: float,
     smoother: OneEuroArrayFilter | None,
     ts_s: float,
+    proj_intrinsics: tuple[float, float, float, float] | None = None,
 ) -> HandState:
     pts = smoother.filter(joints_21_cam_m, ts_s) if smoother is not None else joints_21_cam_m
     z_safe = np.maximum(pts[:, 2], 1e-4)
-    u = (pts[:, 0] / z_safe) * float(intrinsics.fx) + float(intrinsics.cx)
-    v = (pts[:, 1] / z_safe) * float(intrinsics.fy) + float(intrinsics.cy)
+    if proj_intrinsics is not None:
+        fx, fy, cx, cy = proj_intrinsics
+    else:
+        fx, fy, cx, cy = float(intrinsics.fx), float(intrinsics.fy), float(intrinsics.cx), float(intrinsics.cy)
+    u = (pts[:, 0] / z_safe) * fx + cx
+    v = (pts[:, 1] / z_safe) * fy + cy
     kp_2d = np.stack([u, v], axis=-1)
+
+    w_img = float(max(intrinsics.width, 1))
+    h_img = float(max(intrinsics.height, 1))
+    truncated = bool(np.any((u < 0.0) | (u > w_img) | (v < 0.0) | (v > h_img)))
+    x0 = float(np.clip(np.min(u), 0.0, w_img))
+    x1 = float(np.clip(np.max(u), 0.0, w_img))
+    y0 = float(np.clip(np.min(v), 0.0, h_img))
+    y1 = float(np.clip(np.max(v), 0.0, h_img))
+    mask_area_frac = float(np.clip(((x1 - x0) * (y1 - y0)) / (w_img * h_img), 0.0, 1.0))
 
     rot_cam = compute_hand_rotation_cam(pts, handedness)
     quat, rot6d = rotation_to_quat_and_rot6d(rot_cam)
     curls = compute_finger_curls_5d(pts)
-    pinch_m = float(np.linalg.norm(pts[4] - pts[8]))
-    grip_ap = float(np.clip(pinch_m / 0.11, 0.0, 1.0))
+    pinch_m = float(max(0.0, np.linalg.norm(pts[4] - pts[8])))
+    conf_c = round(float(np.clip(conf, 0.0, 1.0)), 4)
 
     return HandState(
         handedness=handedness,
         detected=True,
-        confidence=round(float(np.clip(conf, 0.0, 1.0)), 4),
-        keypoints_2d_px=[[round(float(x), 2), round(float(y), 2)] for x, y in kp_2d],
-        keypoints_3d_cam_m=[[round(float(x), 5), round(float(y), 5), round(float(z), 5)] for x, y, z in pts],
-        wrist_pos_cam_m=[round(float(v), 5) for v in pts[0]],
-        wrist_quat_xyzw_cam=[round(float(v), 6) for v in quat],
-        wrist_rot6d_cam=[round(float(v), 6) for v in rot6d],
-        finger_curls_5d=[round(float(v), 4) for v in curls],
-        pinch_distance_m=round(pinch_m, 4),
-        gripper_aperture=round(grip_ap, 4),
-        occluded=False,
+        confidence=conf_c,
+        visibility=conf_c,
+        truncated=truncated,
+        landmarks_2d_px=[[round(float(x), 2), round(float(y), 2)] for x, y in kp_2d],
+        landmarks_3d_cam_m=[[round(float(x), 5), round(float(y), 5), round(float(z), 5)] for x, y, z in pts],
+        wrist_pos_cam_m=[round(float(c), 5) for c in pts[0]],
+        wrist_quat_xyzw_world=[round(float(q), 6) for q in quat],
+        wrist_rot6d_world=[round(float(r), 6) for r in rot6d],
+        finger_curls_5d=[round(float(c), 4) for c in curls],
+        gripper_aperture_m=round(pinch_m, 4),
+        mask_area_frac=round(mask_area_frac, 5),
     )
 
 
@@ -259,6 +274,7 @@ class EgoHandSOMAHandTracker:
         self._sidecar_right: np.ndarray | None = None
         self._sidecar_conf_l: np.ndarray | None = None
         self._sidecar_conf_r: np.ndarray | None = None
+        self._sidecar_proj_intrinsics: tuple[float, float, float, float] | None = None
         self._live_model: Any | None = None
         self._fallback: MediaPipeHandTracker | None = None
         self._smooth_l = (
@@ -300,6 +316,10 @@ class EgoHandSOMAHandTracker:
             self._sidecar_conf_l = np.asarray(data["left_confidence"], dtype=np.float64)
         if "right_confidence" in data:
             self._sidecar_conf_r = np.asarray(data["right_confidence"], dtype=np.float64)
+        if "proj_intrinsics_fx_fy_cx_cy" in data:
+            pi = np.asarray(data["proj_intrinsics_fx_fy_cx_cy"], dtype=np.float64).reshape(-1)
+            if pi.size == 4 and np.all(np.isfinite(pi)) and pi[0] > 10.0 and pi[1] > 10.0:
+                self._sidecar_proj_intrinsics = (float(pi[0]), float(pi[1]), float(pi[2]), float(pi[3]))
 
     def _from_sidecar_frame(self, idx: int, ts_s: float) -> tuple[HandState, HandState]:
         out: dict[str, HandState] = {}
@@ -314,12 +334,12 @@ class EgoHandSOMAHandTracker:
                 self.qc_stats["checked"] += 1
                 if qc["qc_passed"]:
                     self.qc_stats["passed"] += 1
-                    out[side] = _hand_state_from_cam3d(side, pts21, self.intrinsics, conf, smoother, ts_s)
+                    out[side] = _hand_state_from_cam3d(side, pts21, self.intrinsics, conf, smoother, ts_s, proj_intrinsics=self._sidecar_proj_intrinsics)
                 else:
                     self.qc_stats["failed"] += 1
-                    out[side] = HandState(handedness=side, detected=False, occluded=True)
+                    out[side] = HandState(handedness=side, detected=False)
             else:
-                out[side] = HandState(handedness=side, detected=False, occluded=False)
+                out[side] = HandState(handedness=side, detected=False)
         return out["left"], out["right"]
 
     def process_frame(self, bgr: np.ndarray, ts_s: float) -> tuple[HandState, HandState]:

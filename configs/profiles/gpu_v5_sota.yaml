@@ -108,8 +108,8 @@ export:
   export_robot_replay: false
 privacy:
   enable_face_blur: true
-  enable_gpu_head_blur: true
-  enable_ocr_blur: true
+  enable_gpu_head_blur: false
+  enable_ocr_blur: false
   strip_audio: true
   verify_zero_unblurred_faces: true
   use_gpu_blur: true

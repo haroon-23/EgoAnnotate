@@ -88,13 +88,18 @@ def generate_audit_bundle(
 
     # 4. Honest Human Gold-Set Calibration Status (G05 & G18) — NEVER fabricated
     gold_status: dict[str, Any] = {"g05_chirality": "UNVERIFIED_REQUIRES_HUMAN_GOLD", "g18_gold_set": "UNVERIFIED_REQUIRES_HUMAN_GOLD"}
-    if is_episode and labels_csv is not None and Path(labels_csv).exists():
-        g05 = _run_gate_script("gates/g05_chirality.py", [str(tdir), "--labels-csv", str(labels_csv)], root)
+    gold_target: Path | None = tdir if is_episode else None
+    if gold_target is None and (tdir.parent / "episodes").is_dir():
+        qa_eps = sorted(p.parent for p in (tdir.parent / "episodes").glob("*/pipeline_eval_view.json"))
+        if qa_eps:
+            gold_target = qa_eps[0]
+    if gold_target is not None and labels_csv is not None and Path(labels_csv).exists():
+        g05 = _run_gate_script("gates/g05_chirality.py", [str(gold_target), "--labels-csv", str(labels_csv)], root)
         gold_status["g05_chirality"] = "VERIFIED" if g05["passed"] else "FAILED"
         if not g05["passed"]:
             hard_failures.append("g05_chirality:failed")
-    if is_episode and gold_json is not None and Path(gold_json).exists():
-        g18 = _run_gate_script("gates/g18_gold_set_thresholds.py", [str(tdir), "--gold", str(gold_json)], root)
+    if gold_target is not None and gold_json is not None and Path(gold_json).exists():
+        g18 = _run_gate_script("gates/g18_gold_set_thresholds.py", [str(gold_target), "--gold", str(gold_json)], root)
         gold_status["g18_gold_set"] = "VERIFIED" if g18["passed"] else "FAILED"
         if not g18["passed"]:
             hard_failures.append("g18_gold_set:failed")
