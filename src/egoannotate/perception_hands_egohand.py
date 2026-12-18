@@ -224,8 +224,8 @@ def _hand_state_from_cam3d(
     y1 = float(np.clip(np.max(v), 0.0, h_img))
     mask_area_frac = float(np.clip(((x1 - x0) * (y1 - y0)) / (w_img * h_img), 0.0, 1.0))
 
-    rot_cam = compute_hand_rotation_cam(pts, handedness)
-    quat, rot6d = rotation_to_quat_and_rot6d(rot_cam)
+    # World-frame pose/orientation MUST be populated via register_hand_and_objects_to_world(cam_pose, hand, ...)
+    # Never write camera-frame rotation directly into *_world fields (prevents head-rotation leakage).
     curls = compute_finger_curls_5d(pts)
     pinch_m = float(max(0.0, np.linalg.norm(pts[4] - pts[8])))
     conf_c = round(float(np.clip(conf, 0.0, 1.0)), 4)
@@ -239,8 +239,6 @@ def _hand_state_from_cam3d(
         landmarks_2d_px=[[round(float(x), 2), round(float(y), 2)] for x, y in kp_2d],
         landmarks_3d_cam_m=[[round(float(x), 5), round(float(y), 5), round(float(z), 5)] for x, y, z in pts],
         wrist_pos_cam_m=[round(float(c), 5) for c in pts[0]],
-        wrist_quat_xyzw_world=[round(float(q), 6) for q in quat],
-        wrist_rot6d_world=[round(float(r), 6) for r in rot6d],
         finger_curls_5d=[round(float(c), 4) for c in curls],
         gripper_aperture_m=round(pinch_m, 4),
         mask_area_frac=round(mask_area_frac, 5),

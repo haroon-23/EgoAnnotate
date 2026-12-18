@@ -262,7 +262,7 @@ class EpisodeQualityReport(BaseModel):
 
 
 class EpisodeIR(BaseModel):
-    schema_version: str = "3.0.0"
+    schema_version: str = "4.0.0"
     episode_id: str
     created_utc: str
     profile_used: str

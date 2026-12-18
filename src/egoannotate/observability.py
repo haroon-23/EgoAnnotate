@@ -175,7 +175,7 @@ def export_interactive_3d_viewer_html(ir: EpisodeIR, out_path: Path, max_samples
   <span class="dot" style="background:#60a5fa"></span>Camera VO &nbsp;
   <span class="dot" style="background:#34d399"></span>Left Hand &nbsp;
   <span class="dot" style="background:#f59e0b"></span>Right Hand &nbsp;
-  <span class="dot" style="background:#f43f5e"></span>Grasp Affordances<br/>
+  <span class="dot" style="background:#f43f5e"></span>Grasp Affordances ({len(ir.grasp_events)})<br/>
   <small>Drag to orbit &bull; Scroll to zoom</small>
 </div>
 <canvas id="c"></canvas>

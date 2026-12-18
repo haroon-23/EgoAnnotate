@@ -781,12 +781,22 @@ class Qwen3VLFastAnnotator:
         self,
         keyframes_bgr: list[np.ndarray],
         verb_hint: str,
+        *,
+        scene_objects: list[str] | None = None,
+        task_goal: str | None = None,
     ) -> str:
+        ctx_parts: list[str] = []
+        if task_goal:
+            ctx_parts.append(f"Task context: {task_goal}")
+        if scene_objects:
+            ctx_parts.append(f"Visible objects: {', '.join(scene_objects[:6])}")
+        ctx_str = (" " + " | ".join(ctx_parts) + ".") if ctx_parts else ""
         prompt = (
             "Write one short imperative instruction describing the hand-object action "
-            f"(verb hint: {verb_hint}). Example: 'Spread mortar on floor with right hand using trowel.' "
-            "Name only the action, hand (left, right, or both), and object/tool. "
-            "Never mention a robot, camera, person, or operator clothing."
+            f"(verb hint: {verb_hint}).{ctx_str} "
+            "Example: 'Place green fabric on board with both hands.' "
+            "Name only the action, hand (left, right, or both), and an object/tool actually visible in the frames. "
+            "Never invent unseen objects and never mention a robot, camera, person, or operator clothing."
         )
         raw = self.generate(keyframes_bgr[:2], prompt, max_new_tokens=48)
         return sanitize_vla_caption(raw, verb_hint) if raw else ""
@@ -796,13 +806,13 @@ class Qwen3VLFastAnnotator:
     stage="depth",
     name="moge2_mit",
     code_license="MIT",
-    weights_license="MIT",
+    weights_license="CC-BY-NC-SA-4.0",
     requires_gpu=True,
-    notes="MoGe-2 metric depth, surface normals, validity mask, and normalized camera intrinsics.",
-    license_url="https://github.com/microsoft/MoGe/blob/main/LICENSE",
+    notes="Quarantined R&D-only backend: MIT code, CC-BY-NC-SA-4.0 non-commercial weights (clarified Dec 2026). Use da3_metric_large_apache commercially.",
+    license_url="https://huggingface.co/microsoft/moge-2-vitb-normal",
 )
 def build_moge2_mit(model_id: str = "microsoft/moge-2-vitb-normal") -> dict[str, str]:
-    return {"model_id": model_id, "license": "MIT", "runtime": "torch_cuda"}
+    return {"model_id": model_id, "license": "CC-BY-NC-SA-4.0", "runtime": "torch_cuda"}
 
 
 @register_backend(

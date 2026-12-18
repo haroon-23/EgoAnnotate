@@ -36,7 +36,7 @@ perception:
   - object
 geometry:
   vo_backend: dpvo_mit
-  depth_backend: moge2_mit
+  depth_backend: da3_metric_large_apache
   depth_provenance: auto
   auto_estimate_intrinsics: true
   estimate_distortion: true

@@ -387,6 +387,13 @@ def solve_arm_trajectory_ik_batched(
         if use_6dof
         else None
     )
+    if use_6dof and rot_tgt_t is not None:
+        with torch.inference_mode():
+            _, rot_neutral, _, _ = _fk_and_6dof_jacobian_torch(
+                j_types, origins_t, rot_origins_t, axes_t, actuated_idx, q_mid.unsqueeze(0)
+            )
+            rot_rel = torch.matmul(rot_tgt_t[0:1].transpose(1, 2), rot_tgt_t)
+            rot_tgt_t = torch.matmul(rot_neutral, rot_rel)
     ori_w = float(orientation_weight)
 
     with torch.inference_mode():

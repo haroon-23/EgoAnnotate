@@ -22,13 +22,13 @@ def test_cli_audit_licenses_lists_all_v4_commercial_backends(
     by_name = {b["name"]: b for b in payload["backends"]}
     for expected in (
         "rtmw_133_apache",
-        "moge2_mit",
         "da3_metric_large_apache",
         "qwen3_vl_local",
         "qwen3_vl_vllm",
     ):
         assert expected in by_name
         assert by_name[expected]["commercial_ok"] is True
+    assert "moge2_mit" in by_name and by_name["moge2_mit"]["commercial_ok"] is False
 
 
 def test_cli_parser_supports_v4_commands() -> None:

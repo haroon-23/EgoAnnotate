@@ -5,14 +5,14 @@ bimanual_min_sep_m: 0.10
 arms:
   - side: left
     ee_link: left_hand_tcp
-    workspace_center_m: [0.30, 0.18, 0.12]
-    workspace_scale: 0.55
+    workspace_center_m: [0.36, 0.44, 0.21]
+    workspace_scale: 0.45
     table_z_m: -0.25
     max_joint_vel_radps: 2.8
   - side: right
     ee_link: right_hand_tcp
-    workspace_center_m: [0.30, -0.18, 0.12]
-    workspace_scale: 0.55
+    workspace_center_m: [0.36, -0.44, 0.21]
+    workspace_scale: 0.45
     table_z_m: -0.25
     max_joint_vel_radps: 2.8
 dexterous_hand:

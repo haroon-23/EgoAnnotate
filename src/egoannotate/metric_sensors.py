@@ -183,7 +183,8 @@ def fuse_metric_depth_stream(
     scale_prov.scale_source = (
         "calibrated_intrinsics_and_metric_depth" if calibrated else "metric_depth_and_palm_prior"
     )
-    scale_prov.depth_provenance = "calibrated_stereo_imu" if calibrated else "estimated_metric_monocular"
+    # Depth sidecar alone is never full stereo+IMU until calibrated IMU alignment also runs
+    scale_prov.depth_provenance = "estimated_metric_monocular"
     scale_prov.is_calibrated_metric = calibrated
     scale_prov.scale_uncertainty_pct = round(uncert_pct, 3)
     return {

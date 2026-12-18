@@ -12,6 +12,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
@@ -121,6 +122,7 @@ class VideoActionChunkPolicy(nn.Module):
             nn.GELU(),
             nn.AdaptiveAvgPool2d((4, 4)),
             nn.Flatten(),
+            nn.Dropout(0.10),
             nn.Linear(32 * 16, d_model),
             nn.LayerNorm(d_model),
         )
@@ -134,7 +136,7 @@ class VideoActionChunkPolicy(nn.Module):
             d_model=d_model,
             nhead=4,
             dim_feedforward=d_model * 2,
-            dropout=0.05,
+            dropout=0.15,
             batch_first=True,
             activation="gelu",
         )
@@ -142,16 +144,30 @@ class VideoActionChunkPolicy(nn.Module):
         self.action_head = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.GELU(),
+            nn.Dropout(0.15),
             nn.Linear(d_model, self.chunk_size * self.action_dim),
         )
+        nn.init.normal_(self.action_head[-1].weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.action_head[-1].bias)
+        self.persist_gate = nn.Parameter(torch.zeros(1, 1, self.action_dim))
 
-    def forward(self, images: torch.Tensor, state: torch.Tensor, task_idx: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        images: torch.Tensor,
+        state: torch.Tensor,
+        task_idx: torch.Tensor,
+        prev_action: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         v_tok = self.visual_encoder(images).unsqueeze(1)
         s_tok = self.state_encoder(state).unsqueeze(1)
         t_tok = self.task_emb(task_idx.clamp(min=0, max=self.task_emb.num_embeddings - 1)).unsqueeze(1)
         tokens = torch.cat([v_tok, s_tok, t_tok], dim=1)
         fused = self.fusion(tokens).mean(dim=1)
-        return self.action_head(fused).view(-1, self.chunk_size, self.action_dim)
+        delta = self.action_head(fused).view(-1, self.chunk_size, self.action_dim)
+        if prev_action is not None:
+            anchor = prev_action.unsqueeze(1).expand(-1, self.chunk_size, -1)
+            return torch.tanh(self.persist_gate) * anchor + delta
+        return delta
 
 
 def generate_groot_n17_training_bundle(
@@ -202,6 +218,19 @@ def generate_groot_n17_training_bundle(
             "--policy.tune_diffusion_model=true",
             "--batch_size=32",
             "--steps=20000",
+        ],
+        "isaac_groot_v3_to_v2_cli": [
+            "python",
+            "scripts/lerobot_conversion/convert_v3_to_v2.py",
+            "--repo-id=screu/egocentric_v5",
+            f"--root={ds_root.name}",
+        ],
+        "isaac_groot_finetune_cli": [
+            "bash",
+            "examples/finetune.sh",
+            f"--base-model-path={base_model_id}",
+            f"--dataset-path={ds_root.name}",
+            "--embodiment-tag=NEW_EMBODIMENT",
         ],
     }
     cfg_path = dst / "groot_n17_train_config.json"
@@ -254,7 +283,19 @@ def run_v2a_benchmark(
 
     bundle = generate_groot_n17_training_bundle(ds_root, dst, horizon=horizon)
 
-    if backend == "groot_n17" and shutil.which("lerobot-train"):
+    if backend == "groot_n17":
+        if not shutil.which("lerobot-train"):
+            report = {
+                "schema": "egoannotate_v2a_benchmark_v1",
+                "backend": "groot_n17",
+                "dataset_name": ds_root.name,
+                "groot_bundle": bundle,
+                "fallback_refused": True,
+                "error": "lerobot-train CLI not found on PATH; refusing silent fallback to local_v2a_chunk.",
+                "benchmark_passed": False,
+            }
+            (dst / "V2A_BENCHMARK_REPORT.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            return report
         cmd = [
             "bash",
             str(dst / "run_groot_n17_finetune.sh"),
@@ -276,7 +317,7 @@ def run_v2a_benchmark(
     pqs = sorted((ds_root / "data").rglob("*.parquet"))
     if not pqs:
         raise FileNotFoundError(f"No Parquet shards found under {ds_root / 'data'}")
-    tbl = pq.read_table(pqs[0])
+    tbl = pa.concat_tables([pq.read_table(p) for p in pqs], promote_options='default') if len(pqs) > 1 else pq.read_table(pqs[0])
     act_col = action_column if action_column in tbl.column_names else "action"
     state_col = "observation.state_ego_gravity" if "observation.state_ego_gravity" in tbl.column_names else "observation.state"
 
@@ -299,24 +340,70 @@ def run_v2a_benchmark(
         raise ValueError(f"Insufficient contiguous frames for V2A chunk horizon={eff_horizon} (found {len(valid_starts)} samples)")
 
     video_cands = sorted((ds_root / "videos").rglob("*.mp4"))
-    vid_arr, visual_ok = _sample_video_tensors(video_cands[0], [int(frame_ids[i]) for i in valid_starts]) if video_cands else (None, False)
-    if vid_arr is None:
-        vid_arr = np.zeros((len(valid_starts), 3, 64, 64), dtype=np.float32)
+    vid_arr = np.zeros((len(valid_starts), 3, 64, 64), dtype=np.float32)
+    visual_ok = False
+    if video_cands:
+        if len(video_cands) == 1:
+            cap_chk = cv2.VideoCapture(str(video_cands[0]))
+            n_vid_f = int(cap_chk.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            cap_chk.release()
+            use_global = len(set(ep_ids.tolist())) > 1 and n_vid_f >= n_rows
+            req_idxs = [int(i) if use_global else int(frame_ids[i]) for i in valid_starts]
+            arr0, ok0 = _sample_video_tensors(video_cands[0], req_idxs)
+            if arr0 is not None and ok0:
+                vid_arr = arr0
+                visual_ok = True
+        else:
+            by_ep: dict[int, list[tuple[int, int]]] = {}
+            for pos_i, start_i in enumerate(valid_starts):
+                by_ep.setdefault(int(ep_ids[start_i]), []).append((pos_i, int(frame_ids[start_i])))
+            any_ok = False
+            for ep_i, pairs in sorted(by_ep.items()):
+                vp = video_cands[ep_i] if 0 <= ep_i < len(video_cands) else video_cands[-1]
+                arr_ep, ok_ep = _sample_video_tensors(vp, [fi for _, fi in pairs])
+                if arr_ep is not None and ok_ep:
+                    for k_row, (pos_i, _) in enumerate(pairs):
+                        vid_arr[pos_i] = arr_ep[k_row]
+                    any_ok = True
+            visual_ok = any_ok
 
-    obs_x = np.stack([states[i] for i in valid_starts], axis=0)
+    raw_obs = np.stack([states[i] for i in valid_starts], axis=0)
     act_y = np.stack([actions[i : i + eff_horizon] for i in valid_starts], axis=0)
     prev_a = np.stack([actions[max(0, i - 1)] for i in valid_starts], axis=0)
+    obs_x = np.concatenate([raw_obs, prev_a], axis=1)
     tsk_x = np.asarray([int(task_ids[i]) for i in valid_starts], dtype=np.int64)
 
-    # Strict chronological split: first 80% train, last 20% held-out validation (zero leakage)
-    split = max(4, min(len(valid_starts) - 2, int(round(len(valid_starts) * 0.8))))
+    # Held-out episode split when >= 2 episodes exist; chronological 80/20 only for single-episode smoke
+    start_eps = [int(ep_ids[i]) for i in valid_starts]
+    uniq_eps = sorted(set(start_eps))
+    split_strategy = "single_episode_chronological"
+    if len(uniq_eps) >= 2:
+        n_val_eps = max(1, int(round(len(uniq_eps) * 0.2)))
+        val_ep_set = set(uniq_eps[-n_val_eps:])
+        tr_pos = [idx for idx, e in enumerate(start_eps) if e not in val_ep_set]
+        va_pos = [idx for idx, e in enumerate(start_eps) if e in val_ep_set]
+        if len(tr_pos) >= 4 and len(va_pos) >= 2:
+            order = tr_pos + va_pos
+            vid_arr = vid_arr[order]
+            obs_x = obs_x[order]
+            act_y = act_y[order]
+            prev_a = prev_a[order]
+            tsk_x = tsk_x[order]
+            split = len(tr_pos)
+            split_strategy = "held_out_episode"
+        else:
+            split = max(4, min(len(valid_starts) - 2, int(round(len(valid_starts) * 0.8))))
+    else:
+        split = max(4, min(len(valid_starts) - 2, int(round(len(valid_starts) * 0.8))))
     s_mean = obs_x[:split].mean(axis=0, keepdims=True)
-    s_std = np.maximum(obs_x[:split].std(axis=0, keepdims=True), 1e-5)
+    raw_s_std = obs_x[:split].std(axis=0, keepdims=True)
+    s_std = np.where(raw_s_std < 1e-3, 1.0, raw_s_std)
     a_mean = act_y[:split].mean(axis=(0, 1), keepdims=True)
-    a_std = np.maximum(act_y[:split].std(axis=(0, 1), keepdims=True), 1e-5)
+    raw_a_std = act_y[:split].std(axis=(0, 1), keepdims=True)
+    a_std = np.where(raw_a_std < 1e-3, 1.0, raw_a_std)
 
-    obs_norm = (obs_x - s_mean) / s_std
-    act_norm = (act_y - a_mean) / a_std
+    obs_norm = np.clip((obs_x - s_mean) / s_std, -8.0, 8.0)
+    act_norm = np.clip((act_y - a_mean) / a_std, -8.0, 8.0)
 
     torch.manual_seed(int(seed))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -324,28 +411,33 @@ def run_v2a_benchmark(
         obs_dim=int(obs_x.shape[1]),
         action_dim=int(actions.shape[1]),
         chunk_size=eff_horizon,
+        d_model=64,
         num_tasks=int(max(int(tsk_x.max()) + 2, 16)),
     ).to(device)
 
+    prev_a_norm = np.clip((prev_a - a_mean[:, 0, :]) / a_std[:, 0, :], -8.0, 8.0).astype(np.float32)
     tr_ds = TensorDataset(
         torch.from_numpy(vid_arr[:split]),
         torch.from_numpy(obs_norm[:split]),
         torch.from_numpy(tsk_x[:split]),
+        torch.from_numpy(prev_a_norm[:split]),
         torch.from_numpy(act_norm[:split]),
     )
     va_img = torch.from_numpy(vid_arr[split:]).to(device)
     va_obs = torch.from_numpy(obs_norm[split:]).to(device)
     va_tsk = torch.from_numpy(tsk_x[split:]).to(device)
+    va_prev = torch.from_numpy(prev_a_norm[split:]).to(device)
     va_act_norm = torch.from_numpy(act_norm[split:]).to(device)
 
     tr_loader = DataLoader(tr_ds, batch_size=max(2, min(int(batch_size), len(tr_ds))), shuffle=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=5e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(2, int(epochs)))
     loss_fn = nn.SmoothL1Loss(beta=0.5)
 
     def _eval_val() -> tuple[float, float, float, bool]:
         model.eval()
         with torch.inference_mode():
-            pred_n = model(va_img, va_obs, va_tsk)
+            pred_n = model(va_img, va_obs, va_tsk, prev_action=va_prev)
             v_loss = float(loss_fn(pred_n, va_act_norm).item())
             finite = bool(torch.isfinite(pred_n).all().item())
             pred_denorm = pred_n.detach().cpu().numpy() * a_std + a_mean
@@ -359,16 +451,19 @@ def run_v2a_benchmark(
         model.train()
         ep_loss = 0.0
         n_b = 0
-        for b_img, b_obs, b_tsk, b_act in tr_loader:
-            b_img, b_obs, b_tsk, b_act = b_img.to(device), b_obs.to(device), b_tsk.to(device), b_act.to(device)
+        for b_img, b_obs, b_tsk, b_prev, b_act in tr_loader:
+            b_img, b_obs, b_tsk, b_prev, b_act = (
+                b_img.to(device), b_obs.to(device), b_tsk.to(device), b_prev.to(device), b_act.to(device)
+            )
             opt.zero_grad(set_to_none=True)
-            pred = model(b_img, b_obs, b_tsk)
+            pred = model(b_img, b_obs, b_tsk, prev_action=b_prev)
             loss = loss_fn(pred, b_act)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             ep_loss += float(loss.item())
             n_b += 1
+        sched.step()
         train_losses.append(round(ep_loss / max(n_b, 1), 6))
 
     val_final_loss, val_rmse, val_l1, finite_ok = _eval_val()
@@ -379,9 +474,26 @@ def run_v2a_benchmark(
     lift_pct = round(((ref_baseline - val_rmse) / max(ref_baseline, 1e-8)) * 100.0, 2)
     val_drop_pct = round(((val_init_loss - val_final_loss) / max(val_init_loss, 1e-8)) * 100.0, 2)
 
+    ckpt_path = dst / "local_v2a_smoke.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "obs_dim": int(obs_x.shape[1]),
+            "action_dim": int(actions.shape[1]),
+            "chunk_size": int(eff_horizon),
+            "s_mean": s_mean.tolist(),
+            "s_std": s_std.tolist(),
+            "a_mean": a_mean.tolist(),
+            "a_std": a_std.tolist(),
+        },
+        ckpt_path,
+    )
     report = {
         "schema": "egoannotate_v2a_benchmark_v1",
         "backend": "local_v2a_chunk",
+        "artifact_role": "trainability_smoke_policy_not_production_vla",
+        "checkpoint_path": ckpt_path.name,
+        "split_strategy": split_strategy,
         "device": str(device),
         "dataset_name": ds_root.name,
         "state_column": state_col,
@@ -406,7 +518,13 @@ def run_v2a_benchmark(
         "beats_persistence_baseline": bool(val_rmse < persist_rmse),
         "finite_predictions": bool(finite_ok),
         "groot_bundle": bundle,
-        "benchmark_passed": bool(finite_ok and bundle["modality_validated"] and (val_final_loss < val_init_loss)),
+        "benchmark_passed": bool(
+            finite_ok
+            and visual_ok
+            and bundle["modality_validated"]
+            and (val_final_loss < val_init_loss)
+            and (val_rmse < zero_rmse)
+        ),
     }
     (dst / "V2A_BENCHMARK_REPORT.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

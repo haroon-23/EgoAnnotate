@@ -60,9 +60,11 @@ def test_a2_dynamic_hand_masked_vo_3frame_and_worksurface() -> None:
 
 
 def test_a3_vipe_commercial_firewall_and_sidecar(tmp_path: Path) -> None:
-    assert assert_vipe_commercial_clean("moge2_mit") == "moge2_mit"
+    assert assert_vipe_commercial_clean("da3_metric_large_apache") == "da3_metric_large_apache"
     with pytest.raises(CommercialLicenseError):
         assert_vipe_commercial_clean("unik3d")
+    with pytest.raises(CommercialLicenseError):
+        assert_vipe_commercial_clean("moge2_mit")
     poses = np.repeat(np.eye(4, dtype=np.float64)[None, :, :], 5, axis=0)
     poses[:, 0, 3] = np.linspace(0.0, 0.4, 5)
     npz_p = tmp_path / "vipe_poses.npz"

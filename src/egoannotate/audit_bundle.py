@@ -7,7 +7,7 @@ from typing import Any
 from src.egoannotate.groot_bridge import validate_groot_modality_json
 from src.egoannotate.policy_gate import validate_lerobot_v3_dataset
 
-_STRICT_IP_BLOCKED_MARKERS = ("rtmw_133_apache", "cocktail14", "unik3d", "mano")
+_STRICT_IP_BLOCKED_MARKERS = ("rtmw_133_apache", "cocktail14", "unik3d", "mano", "moge2", "moge-2")
 
 
 def _sha256_or_none(p: Path) -> str | None:
@@ -44,7 +44,7 @@ def generate_audit_bundle(
     run_smoke_train: bool = False,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run independent non-tautological checks & G01-G21 gates and write AUDIT_CERTIFICATE.json + AUDIT_SUMMARY.md."""
+    """Run independent policy/modality/episode gates and write AUDIT_CERTIFICATE.json + AUDIT_SUMMARY.md with explicit claim tier."""
     tdir = Path(target_dir).resolve()
     root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parents[2]
     is_episode = (tdir / "run_report.json").exists()
@@ -121,6 +121,10 @@ def generate_audit_bundle(
     checks["commercial_strict_ip"] = {"enabled": commercial_strict, "violations": ip_violations, "passed": len(ip_violations) == 0}
     if ip_violations:
         hard_failures.append(f"commercial_strict_ip:{ip_violations}")
+    if commercial_strict:
+        bad_degs = [d for d in degradations if str(d.get("severity", "warn")).lower() in ("warn", "error")]
+        if bad_degs:
+            hard_failures.append(f"commercial_strict_degradations:{len(bad_degs)}")
 
     # 6. Artifact SHA-256 Digest Chain
     digests = {
@@ -142,11 +146,16 @@ def generate_audit_bundle(
         target_label = tdir.name
 
     overall_ok = len(hard_failures) == 0
+    g05_v = gold_status["g05_chirality"] == "VERIFIED"
+    g18_v = gold_status["g18_gold_set"] == "VERIFIED"
+    claim_tier = "FAILED" if not overall_ok else ("GOLD_CALIBRATED" if (g05_v and g18_v) else ("SILVER_PARTIAL_GOLD" if (g05_v or g18_v) else "BRONZE_AUTOMATED_ONLY"))
     cert = {
         "schema": "egoannotate_audit_certificate_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "git_sha": git_sha,
         "target_dir": target_label,
+        "claim_tier": claim_tier,
+        "gates_executed": [gr["gate"] for gr in gate_results],
         "automated_audit_passed": overall_ok,
         "hard_failures": hard_failures,
         "degradation_count": len(degradations),
@@ -160,7 +169,7 @@ def generate_audit_bundle(
         f"# EgoAnnotate Independent Audit Summary (`{tdir.name}`)",
         "",
         f"- **Generated (UTC):** `{cert['generated_utc']}` | **Git SHA:** `{git_sha}`",
-        f"- **Automated Gates & Readers:** `{'ALL_AUTOMATED_CHECKS_OK' if overall_ok else 'FAILED'}` (hard failures: `{len(hard_failures)}`)",
+        f"- **Claim Tier:** `{claim_tier}` | **Automated Gates Executed:** `{len(gate_results)}` (`{'ALL_AUTOMATED_CHECKS_OK' if overall_ok else 'FAILED'}`; hard failures: `{len(hard_failures)}`)",
         f"- **Human Gold Calibration (G05/G18):** `G05={gold_status['g05_chirality']}`, `G18={gold_status['g18_gold_set']}`",
         f"- **Recorded Backend Degradations:** `{len(degradations)}`",
         f"- **MP4 Packet PTS Max Jitter:** `{pg.get('max_mp4_packet_pts_jitter_s', 0.0)}s` (monotonic=`{pg.get('mp4_packet_monotonic')}`, black frames=`{pg.get('visual_black_frames_sampled', 0)}`)",

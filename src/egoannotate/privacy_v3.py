@@ -780,13 +780,17 @@ def _heal_surviving_hits(
                 for enc_it in range(3):
                     # Converge redactions in memory first so each hit GOP typically needs only 1 ffmpeg encode.
                     for mem_it in range(3):
-                        pad_it = 20 + (enc_it * 3 + mem_it) * 6
-                        sig_it = 34.0 + (enc_it * 3 + mem_it) * 6.0
+                        pad_it = min(16, 8 + (enc_it * 2 + mem_it) * 2)
+                        sig_it = 30.0 + (enc_it * 2 + mem_it) * 4.0
                         for lfi, bxs in local_hits.items():
-                            for delta in (-2, -1, 0, 1, 2):
+                            for delta in (-1, 0, 1):
                                 idx = lfi + delta
                                 if 0 <= idx < len(frames):
+                                    fh_i, fw_i = frames[idx].shape[:2]
+                                    f_area = float(max(fh_i * fw_i, 1))
                                     for bx in bxs:
+                                        if ((bx[2] - bx[0]) * (bx[3] - bx[1])) / f_area > 0.20:
+                                            continue
                                         _apply_redaction(
                                             frames[idx],
                                             bx,
@@ -1112,6 +1116,7 @@ def export_sanitized_mp4(
         "audio_stripped": cfg.strip_audio,
         "verified_unblurred_faces": unblurred_audit,
         "unblurred_faces_remaining": unblurred_audit,
+        "privacy_classification": "redacted_pseudonymised_not_anonymous",
         "privacy_pass": bool(unblurred_audit == 0),
     }
 

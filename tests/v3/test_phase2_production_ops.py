@@ -27,8 +27,10 @@ def test_cli_audit_licenses_and_offline_model_manifest(tmp_path: Path) -> None:
     data = json.loads(res.stdout)
     backends = data["backends"]
     assert len(backends) >= 8
-    default_ok = [b for b in backends if b["name"] != "hamer_mano_optional"]
+    quarantined = {"hamer_mano_optional", "moge2_mit"}
+    default_ok = [b for b in backends if b["name"] not in quarantined]
     assert all(b["commercial_ok"] is True and b["is_paid_api"] is False for b in default_ok)
+    assert all(b["commercial_ok"] is False for b in backends if b["name"] in quarantined)
 
     dl = subprocess.run(
         [

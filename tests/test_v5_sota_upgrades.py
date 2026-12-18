@@ -141,3 +141,66 @@ def test_gpu_head_blur_grounding_dino_hook() -> None:
         def detect_batch(self, frames: list[np.ndarray], batch_size: int = 1) -> list[list[dict[str, object]]]:
             return [[{"bbox_xyxy": [10.0, 10.0, 500.0, 320.0], "label": "human face", "score": 0.90}]]
     assert _detect_head_boxes_grounding_dino(dummy, _HugeFakeDino()) == []
+
+
+def test_stabilize_hand_chirality_prevents_dropout_and_midclip_swaps() -> None:
+    from src.egoannotate.perception_hands import stabilize_hand_chirality_tracks
+    from src.egoannotate.schemas import FrameAnnotation, HandState
+
+    def _mk_hand(side: str, x_px: float, y_px: float) -> HandState:
+        lm2 = [[x_px + (i % 5) * 2.0, y_px - (i // 5) * 4.0] for i in range(21)]
+        lm3 = [[(x_px - 512.0) * 0.0008, (y_px - 288.0) * 0.0008, 0.45] for _ in range(21)]
+        return HandState(
+            handedness=side,  # type: ignore[arg-type]
+            detected=True,
+            confidence=0.9,
+            visibility=1.0,
+            landmarks_2d_px=lm2,
+            landmarks_3d_cam_m=lm3,
+            wrist_pos_cam_m=lm3[0],
+        )
+
+    f0 = FrameAnnotation(frame_idx=0, timestamp_s=0.0, left_hand=_mk_hand("left", 435.0, 440.0), right_hand=_mk_hand("right", 580.0, 240.0))
+    # Frame 1: right hand drops out and left hand is misclassified as right
+    f1 = FrameAnnotation(frame_idx=1, timestamp_s=1.0 / 30.0, left_hand=HandState(handedness="left"), right_hand=_mk_hand("right", 436.0, 438.0))
+    # Frame 2: both hands visible but swapped
+    f2 = FrameAnnotation(frame_idx=2, timestamp_s=2.0 / 30.0, left_hand=_mk_hand("left", 575.0, 245.0), right_hand=_mk_hand("right", 437.0, 439.0))
+    frames = [f0, f1, f2]
+    fixed = stabilize_hand_chirality_tracks(frames, img_width=1024, img_height=576)
+    assert fixed == 2
+    assert frames[1].left_hand.detected is True and frames[1].right_hand.detected is False
+    assert abs(frames[1].left_hand.landmarks_2d_px[0][0] - 436.0) < 1.0
+    assert abs(frames[2].left_hand.landmarks_2d_px[0][0] - 437.0) < 1.0
+    assert abs(frames[2].right_hand.landmarks_2d_px[0][0] - 575.0) < 1.0
+
+
+def test_s0_moge2_blocked_and_a2_world_frame_invariance() -> None:
+    from scipy.spatial.transform import Rotation
+    from src.egoannotate.geometry_world import register_hand_and_objects_to_world
+    from src.egoannotate.perception_hands_egohand import _hand_state_from_cam3d
+    from src.egoannotate.schemas import CameraWorldPose
+
+    cfg = load_config(profile="gpu_v5_sota")
+    assert cfg.geometry.depth_backend == "da3_metric_large_apache"
+    with pytest.raises(CommercialLicenseError):
+        PipelineConfig.model_validate({"geometry": {"depth_backend": "moge2_mit"}})
+
+    # A2 frame-invariance test: rotating camera by R_delta while counter-rotating cam landmarks keeps world pose invariant
+    intr = CameraIntrinsicsModel(fx=600.0, fy=600.0, cx=320.0, cy=180.0, width=640, height=360, fov_horizontal_deg=70.0)
+    mp21_a = soma25_to_mp21_landmarks(_synthetic_soma25_hand(0.50))
+    r_delta = Rotation.from_euler("xyz", [20.0, -35.0, 15.0], degrees=True).as_matrix()
+    mp21_b = mp21_a @ r_delta  # R_delta^T @ p_a
+
+    h_a = _hand_state_from_cam3d("right", mp21_a, intr, 0.95, None, 0.0)
+    h_b = _hand_state_from_cam3d("right", mp21_b, intr, 0.95, None, 0.0)
+    assert h_a.wrist_quat_xyzw_world == [0.0, 0.0, 0.0, 1.0]
+
+    pose_a = CameraWorldPose(pos_world_m=[0.0, 0.0, 0.0], quat_xyzw_world=[0.0, 0.0, 0.0, 1.0], tracking_ok=True)
+    pose_b = CameraWorldPose(pos_world_m=[0.0, 0.0, 0.0], quat_xyzw_world=Rotation.from_matrix(r_delta).as_quat().tolist(), tracking_ok=True)
+    register_hand_and_objects_to_world(pose_a, h_a, None, 1.0 / 30.0)
+    register_hand_and_objects_to_world(pose_b, h_b, None, 1.0 / 30.0)
+
+    assert np.allclose(h_a.wrist_pos_world_m, h_b.wrist_pos_world_m, atol=1e-4)
+    assert np.allclose(h_a.landmarks_3d_world_m, h_b.landmarks_3d_world_m, atol=1e-4)
+    qa, qb = np.asarray(h_a.wrist_quat_xyzw_world), np.asarray(h_b.wrist_quat_xyzw_world)
+    assert abs(float(np.dot(qa, qb))) > 0.9999

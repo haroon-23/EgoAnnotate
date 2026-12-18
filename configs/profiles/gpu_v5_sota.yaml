@@ -1,5 +1,5 @@
 # EgoAnnotate v5.0 SOTA Commercial-Clean 24GB+ GPU Production Profile (L4 / RTX 4090 / L40S)
-# Zero MANO, zero Unik3D (CC-BY-NC-SA), zero paid APIs.
+# Zero MANO, zero Unik3D/MoGe-2 (CC-BY-NC-SA weights), zero paid APIs. Face-only privacy blur (pseudonymised, not anonymised).
 runtime:
   profile: gpu_v5_sota
   device: cuda
@@ -39,7 +39,7 @@ perception:
     - object
 geometry:
   vo_backend: vipe_apache
-  depth_backend: moge2_mit
+  depth_backend: da3_metric_large_apache
   depth_provenance: auto
   auto_estimate_intrinsics: true
   estimate_distortion: true

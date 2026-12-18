@@ -244,9 +244,9 @@ def test_p7_stage2b_mocked_cuda_strict_no_fallback_e2e(tmp_path: Path, monkeypat
         def compute_mask_iou(self, m_obj, h_mask):
             return 0.15
 
-    class _FakeMoGe2:
+    class _FakeDA3:
         def __init__(self, **kw):
-            self.backend_used = "moge2_mit"
+            self.backend_used = "da3_metric_large_apache"
         def infer_batch(self, frames_bgr, batch_size=4):
             out = []
             for idx, bgr in enumerate(frames_bgr):
@@ -258,7 +258,7 @@ def test_p7_stage2b_mocked_cuda_strict_no_fallback_e2e(tmp_path: Path, monkeypat
                     "intrinsics_3x3": np.array([[280.0, 0.0, w * 0.5], [0.0, 280.0, h * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
                     "median_depth_m": z,
                     "is_metric": True,
-                    "backend": "moge2_mit",
+                    "backend": "da3_metric_large_apache",
                 })
             return out
 
@@ -269,8 +269,8 @@ def test_p7_stage2b_mocked_cuda_strict_no_fallback_e2e(tmp_path: Path, monkeypat
         (gb_mod, "GroundingDINOGPUDetector", _FakeDINO),
         (pl_mod, "SAM21MaskPropagatorGPU", _FakeSAM21),
         (gb4_mod, "SAM21MaskPropagatorGPU", _FakeSAM21),
-        (pl_mod, "MoGe2MetricDepthGPU", _FakeMoGe2),
-        (gb4_mod, "MoGe2MetricDepthGPU", _FakeMoGe2),
+        (pl_mod, "DA3MetricLargeGPU", _FakeDA3),
+        (gb4_mod, "DA3MetricLargeGPU", _FakeDA3),
     ):
         if hasattr(mod, attr):
             monkeypatch.setattr(mod, attr, cls)
@@ -319,7 +319,7 @@ def test_p7_stage2b_mocked_cuda_strict_no_fallback_e2e(tmp_path: Path, monkeypat
     assert warn_degs == [], f"Unexpected GPU degradations: {warn_degs}"
     assert rep["gpu_enrichment"]["grounding_dino"]["total_detections"] > 0
     assert rep["gpu_enrichment"]["sam21"]["available"] is True
-    assert rep["gpu_enrichment"]["metric_depth"]["backend_used"] == "moge2_mit"
+    assert rep["gpu_enrichment"]["metric_depth"]["backend_used"] == "da3_metric_large_apache"
 
     # Verify all 3 Hungarian-tracked objects have non-zero 3D pos_world_m interpolated across EVERY 30 Hz frame
     ann = json.loads((ep_dir / "annotations.json").read_text(encoding="utf-8"))
@@ -407,12 +407,12 @@ def test_p7_strict_runtime_fallbacks_moge_normals_and_smoke_train(tmp_path: Path
             return [{"mask": m, "area_frac": float(m.mean()), "polygon_norm": [[0.1, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3]], "backend": "box_mask_fallback"}]
         def compute_mask_iou(self, a, b): return 0.1
 
-    class _OkMoGe:
-        def __init__(self, **kw): self.backend_used = "moge2_mit"
+    class _OkDA3:
+        def __init__(self, **kw): self.backend_used = "da3_metric_large_apache"
         def infer_batch(self, frames_bgr, batch_size=4):
             return [{"depth_m": np.full(b.shape[:2], 0.8, dtype=np.float32), "mean_normal": [0.0, 0.0, 1.0],
                      "intrinsics_3x3": np.array([[280.0, 0.0, b.shape[1] * 0.5], [0.0, 280.0, b.shape[0] * 0.5], [0.0, 0.0, 1.0]], dtype=np.float32),
-                     "median_depth_m": 0.8, "is_metric": True, "backend": "moge2_mit"} for b in frames_bgr]
+                     "median_depth_m": 0.8, "is_metric": True, "backend": "da3_metric_large_apache"} for b in frames_bgr]
 
     with monkeypatch.context() as mp:
         for mod, attr, cls in (
@@ -422,8 +422,8 @@ def test_p7_strict_runtime_fallbacks_moge_normals_and_smoke_train(tmp_path: Path
             (gb_mod, "GroundingDINOGPUDetector", _OkDINO),
             (pl_mod, "SAM21MaskPropagatorGPU", _FallbackSAM21),
             (gb4_mod, "SAM21MaskPropagatorGPU", _FallbackSAM21),
-            (pl_mod, "MoGe2MetricDepthGPU", _OkMoGe),
-            (gb4_mod, "MoGe2MetricDepthGPU", _OkMoGe),
+            (pl_mod, "DA3MetricLargeGPU", _OkDA3),
+            (gb4_mod, "DA3MetricLargeGPU", _OkDA3),
         ):
             if hasattr(mod, attr):
                 mp.setattr(mod, attr, cls)

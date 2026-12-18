@@ -27,6 +27,8 @@ DISALLOWED_COMMERCIAL_TOKENS = (
     "yolo-world",
     "sam3",
     "unik3d",
+    "moge2",
+    "moge-2",
 )
 
 

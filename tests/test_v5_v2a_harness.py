@@ -103,6 +103,7 @@ def test_v2a_benchmark_trains_visuomotor_policy_and_emits_groot_bundle(tmp_path:
     assert rep["groot_bundle"]["modality_validated"] is True
     assert rep["benchmark_passed"] is True
     assert (out_dir / "V2A_BENCHMARK_REPORT.json").exists()
+    assert (out_dir / "local_v2a_smoke.pt").exists()
     assert (out_dir / "groot_n17_train_config.json").exists()
     assert (out_dir / "run_groot_n17_finetune.sh").exists()
     assert "/Users/" not in (out_dir / "V2A_BENCHMARK_REPORT.json").read_text(encoding="utf-8")
@@ -120,3 +121,20 @@ def test_v5_cloud_worker_script_syntax() -> None:
     res = subprocess.run(["bash", "-n", "scripts/run_v5_cloud_worker.sh"], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
     assert Path("docker/Dockerfile.v5_cuda128").exists()
+
+
+def test_cli_accepts_gpu_v5_sota_profile_across_subcommands() -> None:
+    parser = build_parser()
+    assert parser.parse_args(["run", "clip.mp4", "--out", "o", "--profile", "gpu_v5_sota"]).profile == "gpu_v5_sota"
+    assert parser.parse_args(["batch-gpu", "in_dir", "--out", "o", "--profile", "gpu_v5_sota"]).profile == "gpu_v5_sota"
+    assert parser.parse_args(["ray-batch", "in_dir", "--out", "o", "--profile", "gpu_v5_sota"]).profile == "gpu_v5_sota"
+
+
+def test_v2a_groot_n17_refuses_silent_fallback_when_cli_missing(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    ds_dir = _create_synthetic_lerobot_v3(tmp_path / "lerobot_v3_groot", n_frames=40)
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    rep = run_v2a_benchmark(ds_dir, tmp_path / "v2a_groot_out", backend="groot_n17")
+    assert rep["backend"] == "groot_n17"
+    assert rep["fallback_refused"] is True
+    assert rep["benchmark_passed"] is False

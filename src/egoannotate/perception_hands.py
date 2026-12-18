@@ -232,12 +232,19 @@ class MediaPipeHandTracker:
         if len(candidates) == 1:
             c = candidates[0]
             label = c["ego_label"]
-            prev_same = self._prev_wrist_px[label]
             other = "right" if label == "left" else "left"
-            prev_other = self._prev_wrist_px[other]
-            if prev_same is None and prev_other is not None:
-                dist_other = float(np.linalg.norm(c["wrist_px"] - prev_other))
-                if dist_other < 0.08 * w_ref and c["score"] < 0.72:
+            prev_same = self._prev_wrist_px[label] if self._missing_streak[label] < 15 else None
+            prev_other = self._prev_wrist_px[other] if self._missing_streak[other] < 15 else None
+            if prev_other is not None:
+                dist_other = float(np.linalg.norm(c["wrist_px"] - prev_other)) / w_ref
+                dist_same = (
+                    float(np.linalg.norm(c["wrist_px"] - prev_same)) / w_ref
+                    if prev_same is not None
+                    else 999.0
+                )
+                if dist_other < 0.10 and (dist_other + 0.08 < dist_same):
+                    label = other
+                elif prev_same is None and dist_other < 0.14 and c["score"] < 0.85:
                     label = other
             return {label: c}
 
@@ -259,7 +266,7 @@ class MediaPipeHandTracker:
             # Egocentric uncrossed prior: discourage assigning left wrist far to the right of right wrist
             dx_inv = (float(cand_l["wrist_px"][0]) - float(cand_r["wrist_px"][0])) / w_ref
             if dx_inv > 0.04:
-                total += (0.55 if not has_hist else 0.35) * dx_inv + (0.25 if not has_hist and dx_inv > 0.08 else 0.0)
+                total += (0.65 if not has_hist else 0.45) * dx_inv + (0.25 if not has_hist and dx_inv > 0.08 else 0.0)
             return total
 
         if _pair_cost(c0, c1) <= _pair_cost(c1, c0):
@@ -469,3 +476,91 @@ def build_mediapipe_pose() -> MediaPipeUpperBodyTracker:
 )
 def build_hamer_optional(**_kwargs: Any) -> Any:
     raise RuntimeError("HaMeR/MANO optional plugin requires external HaMeR install and explicit non-commercial opt-in.")
+
+
+def stabilize_hand_chirality_tracks(
+    frames: list[Any],
+    *,
+    img_width: int,
+    img_height: int,
+    dt_s: float = 1.0 / 30.0,
+    max_gap_frames: int = 18,
+) -> int:
+    """Resolve 1-hand dropout misassignments and 2-hand instantaneous Left/Right swaps across any hand backend."""
+    from src.egoannotate.geometry_world import register_hand_and_objects_to_world
+
+    if len(frames) < 2:
+        return 0
+    wf = float(max(img_width, 1))
+    hf = float(max(img_height, 1))
+
+    def _wrist_norm(h: HandState) -> np.ndarray | None:
+        if not h.detected:
+            return None
+        if h.landmarks_2d_px:
+            return np.array([float(h.landmarks_2d_px[0][0]) / wf, float(h.landmarks_2d_px[0][1]) / hf], dtype=np.float64)
+        if h.wrist_pos_cam_m and float(h.wrist_pos_cam_m[2]) > 0.05:
+            return np.array([float(h.wrist_pos_cam_m[0]), float(h.wrist_pos_cam_m[1])], dtype=np.float64)
+        return None
+
+    last_pos: dict[str, np.ndarray | None] = {"left": None, "right": None}
+    last_fi: dict[str, int] = {"left": -9999, "right": -9999}
+    corrections = 0
+
+    for idx, fr in enumerate(frames):
+        lp = _wrist_norm(fr.left_hand)
+        rp = _wrist_norm(fr.right_hand)
+        prev_l = last_pos["left"] if (last_pos["left"] is not None and (idx - last_fi["left"]) <= max_gap_frames) else None
+        prev_r = last_pos["right"] if (last_pos["right"] is not None and (idx - last_fi["right"]) <= max_gap_frames) else None
+
+        if lp is not None and rp is not None and prev_l is not None and prev_r is not None:
+            d_keep = float(np.linalg.norm(lp - prev_l) + np.linalg.norm(rp - prev_r))
+            d_swap = float(np.linalg.norm(lp - prev_r) + np.linalg.norm(rp - prev_l))
+            if d_swap + 0.08 < d_keep:
+                old_l, old_r = fr.left_hand, fr.right_hand
+                old_l.handedness = "right"
+                old_r.handedness = "left"
+                fr.left_hand, fr.right_hand = old_r, old_l
+                lp, rp = rp, lp
+                corrections += 1
+        elif lp is not None and rp is None and prev_r is not None:
+            d_other = float(np.linalg.norm(lp - prev_r))
+            d_same = float(np.linalg.norm(lp - prev_l)) if prev_l is not None else 999.0
+            if d_other < 0.12 and (d_other + 0.08 < d_same):
+                moved = fr.left_hand
+                moved.handedness = "right"
+                fr.right_hand = moved
+                fr.left_hand = HandState(handedness="left")
+                rp, lp = lp, None
+                corrections += 1
+        elif rp is not None and lp is None and prev_l is not None:
+            d_other = float(np.linalg.norm(rp - prev_l))
+            d_same = float(np.linalg.norm(rp - prev_r)) if prev_r is not None else 999.0
+            if d_other < 0.12 and (d_other + 0.08 < d_same):
+                moved = fr.right_hand
+                moved.handedness = "left"
+                fr.left_hand = moved
+                fr.right_hand = HandState(handedness="right")
+                lp, rp = rp, None
+                corrections += 1
+
+        if lp is not None:
+            last_pos["left"] = lp
+            last_fi["left"] = idx
+        if rp is not None:
+            last_pos["right"] = rp
+            last_fi["right"] = idx
+
+    if corrections > 0:
+        prev_lw: np.ndarray | None = None
+        prev_rw: np.ndarray | None = None
+        for fr in frames:
+            if fr.left_hand.detected and fr.left_hand.landmarks_3d_cam_m:
+                prev_lw = register_hand_and_objects_to_world(fr.camera_pose, fr.left_hand, prev_lw, dt_s)
+            else:
+                prev_lw = None
+            if fr.right_hand.detected and fr.right_hand.landmarks_3d_cam_m:
+                prev_rw = register_hand_and_objects_to_world(fr.camera_pose, fr.right_hand, prev_rw, dt_s)
+            else:
+                prev_rw = None
+    return corrections

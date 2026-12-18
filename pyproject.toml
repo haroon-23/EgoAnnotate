@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "egoannotate"
-version = "4.1.0"
+version = "5.0.0"
 description = "Commercial egocentric video to robot-ready VLA & multi-embodiment LeRobot v3.0 data engine"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"

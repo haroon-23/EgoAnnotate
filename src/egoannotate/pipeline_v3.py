@@ -90,53 +90,66 @@ class EgoAnnotateV3Pipeline:
     def __init__(self, cfg: PipelineConfig | None = None, profile: str = "auto") -> None:
         self.cfg = cfg if cfg is not None else load_config(profile=profile)
 
-    def _stage1_config_sig(self) -> str:
+    def _stage1_config_sig(self, video_path: Path | None = None) -> str:
         import hashlib
 
         cal = str(self.cfg.geometry.calibration_yaml or "")
+        cal_j = str(self.cfg.geometry.calibration_json or "")
         md = str(self.cfg.geometry.metric_depth_path or "")
         imu_s = str(self.cfg.geometry.imu_path or "")
+        sc_sig = ""
+        if video_path is not None:
+            vp = Path(video_path)
+            for c in (
+                vp.with_suffix(".egohand.npz"),
+                vp.parent / f"{vp.stem}_egohand.npz",
+                vp.with_suffix(".vipe_poses.npz"),
+                vp.parent / f"{vp.stem}_vipe_poses.npz",
+            ):
+                if c.exists():
+                    st = c.stat()
+                    sc_sig += f"|{c.name}:{st.st_size}:{int(st.st_mtime)}"
         raw = (
-            f"{self.cfg.perception.hand_backend}|{self.cfg.geometry.vo_backend}|"
-            f"{self.cfg.geometry.assumed_palm_width_m:.4f}|{cal}|{md}|{imu_s}"
+            f"v5.1|{self.cfg.perception.hand_backend}|{self.cfg.perception.detector_backend}|"
+            f"{self.cfg.perception.segmenter_backend}|{self.cfg.geometry.vo_backend}|"
+            f"{self.cfg.geometry.assumed_palm_width_m:.4f}|{cal}|{cal_j}|{md}|{imu_s}{sc_sig}"
         )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
-    def _stage1_cache_path(self, video_sha256: str, target_fps_tag: str = "") -> Path:
+    def _stage1_cache_path(self, video_sha256: str, target_fps_tag: str = "", video_path: Path | None = None) -> Path:
         cache_dir = Path(self.cfg.runtime.cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
         suffix = f"_{target_fps_tag}" if target_fps_tag else ""
-        return cache_dir / f"stage1_{video_sha256[:16]}{suffix}_{self._stage1_config_sig()}.json"
+        return cache_dir / f"stage1_{video_sha256[:16]}{suffix}_{self._stage1_config_sig(video_path)}.json"
 
     def _load_stage1_cache(
         self,
         video_sha256: str,
         expected_total: int,
         target_fps_tag: str = "",
-    ) -> tuple[list[FrameAnnotation], ScaleProvenance, list[list[float]]] | None:
-        cfg_sig = self._stage1_config_sig()
-        cache_dir = Path(self.cfg.runtime.cache_dir)
+        video_path: Path | None = None,
+    ) -> tuple[list[FrameAnnotation], ScaleProvenance, list[list[float]], dict[str, Any]] | None:
+        cfg_sig = self._stage1_config_sig(video_path)
         candidates = [
-            self._stage1_cache_path(video_sha256, target_fps_tag),
-            cache_dir / f"stage1_{video_sha256[:16]}_{target_fps_tag}.json" if target_fps_tag else cache_dir / f"stage1_{video_sha256[:16]}.json",
-            cache_dir / "phase1b_full_video_cache.json",
+            self._stage1_cache_path(video_sha256, target_fps_tag, video_path=video_path),
         ]
         for cp in candidates:
             if not cp.exists():
                 continue
             try:
                 raw = json.loads(cp.read_text(encoding="utf-8"))
-                cached_sig = raw.get("stage1_config_sig")
-                if cached_sig is not None and cached_sig != cfg_sig:
-                    continue
-                if cached_sig is None and self.cfg.perception.hand_backend != "mediapipe_hands":
+                if raw.get("stage1_config_sig") != cfg_sig:
                     continue
                 total_cached = int(raw.get("total_frames", 0))
                 if raw.get("video_sha256") == video_sha256 and abs(total_cached - expected_total) <= 3:
                     frames = [FrameAnnotation.model_validate(f) for f in raw["frames"]]
                     scale_prov = ScaleProvenance.model_validate(raw["scale_provenance"])
                     sparse_pts = raw.get("sparse_world_points", [])
-                    return frames, scale_prov, sparse_pts
+                    meta = {
+                        "hand_backend_used": raw.get("hand_backend_used", self.cfg.perception.hand_backend),
+                        "slam_metrics": raw.get("slam_metrics", {"backend": "opencv_essential_vo", "pose_graph_applied": False}),
+                    }
+                    return frames, scale_prov, sparse_pts, meta
             except (OSError, ValueError, KeyError):
                 continue
         return None
@@ -293,10 +306,17 @@ class EgoAnnotateV3Pipeline:
                 non_idle = [s for s in segments if s.verb != "idle"]
                 step = max(1, len(non_idle) // max_vlm_segs)
                 chosen = non_idle[::step][:max_vlm_segs]
-                mid_idxs = [(s.start_frame + s.end_frame) // 2 for s in chosen]
+                seg_frame_pairs = [
+                    (
+                        s.start_frame + max(0, (s.end_frame - s.start_frame) // 4),
+                        (s.start_frame + s.end_frame) // 2,
+                    )
+                    for s in chosen
+                ]
+                uniq_seg_idxs = sorted({fi for pair in seg_frame_pairs for fi in pair})
                 seg_imgs_raw = self._sample_video_frames_by_idx(
                     video_path,
-                    mid_idxs,
+                    uniq_seg_idxs,
                     fps_ratio=fps_ratio,
                 )
                 if self.cfg.privacy.enable_face_blur and seg_imgs_raw:
@@ -309,11 +329,18 @@ class EgoAnnotateV3Pipeline:
                     seg_imgs = seg_imgs_raw
                 captioned = 0
                 sample_captions: list[str] = []
-                for seg, mfi in zip(chosen, mid_idxs):
-                    seg_bgr = seg_imgs.get(mfi)
-                    if seg_bgr is None:
+                for seg, (efi, mfi) in zip(chosen, seg_frame_pairs):
+                    seg_bgrs = [seg_imgs[k] for k in (efi, mfi) if k in seg_imgs]
+                    if not seg_bgrs:
                         continue
-                    cap_txt = qwen_annotator.describe_segment_keyframes([seg_bgr], seg.verb)
+                    if len(seg_bgrs) == 2 and efi == mfi:
+                        seg_bgrs = seg_bgrs[:1]
+                    cap_txt = qwen_annotator.describe_segment_keyframes(
+                        seg_bgrs,
+                        seg.verb,
+                        scene_objects=disc_labels,
+                        task_goal=language.task_goal,
+                    )
                     if cap_txt:
                         seg.semantic_description = cap_txt
                         seg.geometry_agreement_score = _verify_segment_against_geometry(
@@ -349,13 +376,14 @@ class EgoAnnotateV3Pipeline:
                     noun_counts: dict[str, int] = {}
                     for cap in all_vlm_caps:
                         m_obj = re.search(
-                            r"^[A-Za-z]+(?:\s+(?:up|down|out|in|off|on))?\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z\s-]{1,28}?)(?:\s+(?:with|on|onto|into|to|from|using|against|across|over|under|by)\b|\.)",
+                            r"^[A-Za-z]+(?:\s+(?:up|down|out|in|off|on|for|at|into|onto|toward|towards))?\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z\s-]{1,28}?)(?:\s+(?:with|on|onto|into|to|from|using|against|across|over|under|by)\b|\.)",
                             cap.strip(),
                             flags=re.IGNORECASE,
                         )
                         if m_obj:
                             cand = re.sub(r"[_\s]+", " ", m_obj.group(1).strip().lower()).strip(" -")
-                            if cand and cand not in _stop_nouns:
+                            cand = re.sub(r"^(?:for|at|to|of|in|on|into|onto|with|the|a|an)\s+", "", cand).strip(" -")
+                            if len(cand) >= 3 and cand not in _stop_nouns:
                                 noun_counts[cand] = noun_counts.get(cand, 0) + 1
                         m_tool = re.search(r"\busing\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z\s-]{1,24}?)(?:\.|,|$)", cap.strip(), flags=re.IGNORECASE)
                         if m_tool:
@@ -401,9 +429,23 @@ class EgoAnnotateV3Pipeline:
             raw_kf_dets: dict[int, list[dict[str, Any]]] = {}
             for fi, dets in zip(kf_keys, batch_dets):
                 total_dets += len(dets)
+                canon_prompts = [re.sub(r"[_\s]+", " ", str(p).strip().lower()).strip() for p in active_prompts if str(p).strip()]
+                _junk_tokens = {"for", "the", "a", "an", "of", "to", "in", "on", "at", "with", "and", "or"}
                 norm_dets = []
                 for d in dets:
-                    lbl_d = str(d["label"]).strip().replace(" ", "_") or "manipulated_object"
+                    raw_lbl = re.sub(r"[_\s]+", " ", str(d["label"]).strip().lower()).strip()
+                    matched_canon = next((cp for cp in sorted(canon_prompts, key=len, reverse=True) if cp == raw_lbl), None)
+                    if matched_canon is None:
+                        hits_cp = [cp for cp in canon_prompts if cp and re.search(rf"\b{re.escape(cp)}\b", raw_lbl)]
+                        if hits_cp:
+                            matched_canon = max(hits_cp, key=len)
+                    if matched_canon is not None:
+                        lbl_d = matched_canon.replace(" ", "_")
+                    else:
+                        toks = [t for t in raw_lbl.split() if t not in _junk_tokens]
+                        if not toks:
+                            continue
+                        lbl_d = "_".join(toks[:3])
                     norm_dets.append({"label": lbl_d, "score": float(d["score"]), "bbox_xyxy": [float(v) for v in d["bbox_xyxy"]]})
                     label_counts[lbl_d] = label_counts.get(lbl_d, 0) + 1
                 raw_kf_dets[fi] = norm_dets
@@ -456,6 +498,7 @@ class EgoAnnotateV3Pipeline:
                 clear_gpu_model_cache()
 
         # 2. SAM 2.1 Pixel Masks + Hand-Object Mask IoU
+        kf_obj_masks: dict[int, np.ndarray] = {}
         if cuda_ok and self.cfg.perception.segmenter_backend == "sam21_apache" and kf_boxes:
             t0 = time.perf_counter()
             sam21 = SAM21MaskPropagatorGPU(
@@ -476,6 +519,7 @@ class EgoAnnotateV3Pipeline:
                 if seg_res[0].get("backend") == "box_mask_fallback":
                     sam21_fallback_seen = True
                 m_obj = seg_res[0]["mask"]
+                kf_obj_masks[fi] = np.asarray(m_obj, dtype=bool)
                 h_mask = _hand_bbox_mask(fr_opt, w_im, h_im)
                 iou_val = sam21.compute_mask_iou(m_obj, h_mask)
                 kf_mask_info[fi] = (
@@ -581,9 +625,11 @@ class EgoAnnotateV3Pipeline:
             if kf_obj_world_by_tid:
                 for tid, pts in kf_obj_world_by_tid.items():
                     pts.sort(key=lambda t: t[0])
+                prev_obj_world: dict[int, tuple[float, np.ndarray]] = {}
                 for fr in frames:
                     for obj_st in fr.objects[:3]:
-                        pts = kf_obj_world_by_tid.get(int(obj_st.track_id))
+                        tid_i = int(obj_st.track_id)
+                        pts = kf_obj_world_by_tid.get(tid_i)
                         if not pts:
                             continue
                         if len(pts) == 1:
@@ -596,6 +642,77 @@ class EgoAnnotateV3Pipeline:
                                 dtype=np.float64,
                             )
                         obj_st.pos_world_m = [round(float(v), 5) for v in interp_w]
+                        vel_w = np.zeros(3, dtype=np.float64)
+                        if tid_i in prev_obj_world:
+                            prev_ts, prev_p = prev_obj_world[tid_i]
+                            dt_obj = max(float(fr.timestamp_s) - prev_ts, 1e-4)
+                            vel_w = (interp_w - prev_p) / dt_obj
+                            spd_o = float(np.linalg.norm(vel_w))
+                            if spd_o > 4.5:
+                                vel_w = vel_w * (4.5 / spd_o)
+                        prev_obj_world[tid_i] = (float(fr.timestamp_s), interp_w)
+                        obj_st.vel_world_mps = [round(float(v), 4) for v in vel_w]
+
+            if kf_obj_masks and depth_outs:
+                from src.egoannotate.perception_hands_egohand import compute_3d_hand_mesh_contact_distance_m
+                from src.egoannotate.schemas import CameraIntrinsicsModel
+
+                mesh_hits_by_fi: dict[int, dict[str, float]] = {}
+                mesh_checked = 0
+                mesh_contacts = 0
+                for fi, bgr, dout in zip(kf_keys, kf_bgrs, depth_outs):
+                    m_obj = kf_obj_masks.get(fi)
+                    fr_opt = frames_by_idx.get(fi)
+                    if m_obj is None or fr_opt is None:
+                        continue
+                    dmap = dout["depth_m"]
+                    k_mat = np.asarray(dout["intrinsics_3x3"], dtype=np.float64)
+                    dh_m, dw_m = dmap.shape[:2]
+                    h_im, w_im = bgr.shape[:2]
+                    sx, sy = float(dw_m) / float(max(w_im, 1)), float(dh_m) / float(max(h_im, 1))
+                    intr_d = CameraIntrinsicsModel(
+                        fx=max(float(k_mat[0, 0]) * sx, 10.0),
+                        fy=max(float(k_mat[1, 1]) * sy, 10.0),
+                        cx=float(k_mat[0, 2]) * sx,
+                        cy=float(k_mat[1, 2]) * sy,
+                        width=dw_m,
+                        height=dh_m,
+                        fov_horizontal_deg=70.0,
+                    )
+                    for side, hd in (("left", fr_opt.left_hand), ("right", fr_opt.right_hand)):
+                        if not hd.detected or len(hd.landmarks_3d_cam_m) != 21:
+                            continue
+                        pts_c = np.asarray(hd.landmarks_3d_cam_m, dtype=np.float64)
+                        if len(hd.landmarks_2d_px) == 21:
+                            z_ratios = []
+                            for j_i in (0, 5, 9, 13, 17):
+                                px_u = int(round(hd.landmarks_2d_px[j_i][0] * sx))
+                                px_v = int(round(hd.landmarks_2d_px[j_i][1] * sy))
+                                if 0 <= px_u < dw_m and 0 <= px_v < dh_m:
+                                    zm = float(dmap[px_v, px_u])
+                                    zh = float(pts_c[j_i, 2])
+                                    if np.isfinite(zm) and 0.15 <= zm <= 1.8 and zh > 0.08:
+                                        z_ratios.append(zm / zh)
+                            if z_ratios:
+                                pts_c = pts_c * float(np.clip(np.median(z_ratios), 0.55, 1.45))
+                        cres = compute_3d_hand_mesh_contact_distance_m(pts_c, dmap, m_obj, intr_d)
+                        mesh_checked += 1
+                        cp = float(cres["contact_prob"])
+                        if cp >= 0.45:
+                            mesh_contacts += 1
+                            mesh_hits_by_fi.setdefault(fi, {})[side] = cp
+                            if float(cres["min_distance_m"]) <= 0.065 and fr_opt.objects:
+                                cur_ih = fr_opt.objects[0].in_hand
+                                if cur_ih == "none":
+                                    fr_opt.objects[0].in_hand = side  # type: ignore[assignment]
+                                elif cur_ih != side:
+                                    fr_opt.objects[0].in_hand = "both"
+                if mesh_hits_by_fi:
+                    metrics["_mesh_contact_probs"] = mesh_hits_by_fi
+                metrics["mesh_3d_contact"] = {
+                    "hand_keyframes_checked": mesh_checked,
+                    "contact_keyframes": mesh_contacts,
+                }
 
             if kf_normals:
                 sorted_nkfs = sorted(kf_normals.keys())
@@ -727,7 +844,7 @@ class EgoAnnotateV3Pipeline:
         stage_timings: dict[str, float] = {}
         t1 = time.perf_counter()
         cached = (
-            self._load_stage1_cache(reader.sha256, expected_total, target_fps_tag=fps_tag)
+            self._load_stage1_cache(reader.sha256, expected_total, target_fps_tag=fps_tag, video_path=v_path)
             if use_cache
             else None
         )
@@ -737,7 +854,9 @@ class EgoAnnotateV3Pipeline:
         hand_backend_used = self.cfg.perception.hand_backend
 
         if cached is not None:
-            frames, scale_prov, sparse_pts = cached
+            frames, scale_prov, sparse_pts, _cmeta = cached
+            hand_backend_used = str(_cmeta.get("hand_backend_used", hand_backend_used))
+            slam_metrics = dict(_cmeta.get("slam_metrics") or slam_metrics)
         else:
             use_egohand = self.cfg.perception.hand_backend == "egohand_soma_apache"
             use_rtmw = self.cfg.perception.hand_backend == "rtmw_133_apache"
@@ -868,7 +987,10 @@ class EgoAnnotateV3Pipeline:
                 if body_tracker is not None:
                     body_tracker.close()
 
+            from src.egoannotate.perception_hands import stabilize_hand_chirality_tracks
+            stabilize_hand_chirality_tracks(frames, img_width=reader.intrinsics.width, img_height=reader.intrinsics.height, dt_s=dt_s)
             gloved_filled = interpolate_gloved_hand_dropouts(frames, max_gap_frames=18)
+            stabilize_hand_chirality_tracks(frames, img_width=reader.intrinsics.width, img_height=reader.intrinsics.height, dt_s=dt_s)
             scale_prov = vo.build_scale_provenance(
                 reader.intrinsics,
                 self.cfg.geometry.depth_backend,
@@ -894,12 +1016,14 @@ class EgoAnnotateV3Pipeline:
                 )
             sparse_pts = vo.sparse_world_points[:500]
             if use_cache and os.environ.get("EGOANNOTATE_SKIP_STAGE1_CACHE", "0") != "1":
-                cp = self._stage1_cache_path(reader.sha256, target_fps_tag=fps_tag)
+                cp = self._stage1_cache_path(reader.sha256, target_fps_tag=fps_tag, video_path=v_path)
                 cp.write_text(
                     json.dumps(
                         {
                             "video_sha256": reader.sha256,
-                            "stage1_config_sig": self._stage1_config_sig(),
+                            "stage1_config_sig": self._stage1_config_sig(v_path),
+                            "hand_backend_used": hand_backend_used,
+                            "slam_metrics": slam_metrics,
                             "video_path": str(v_path),
                             "total_frames": len(frames),
                             "scale_provenance": scale_prov.model_dump(),
@@ -961,6 +1085,31 @@ class EgoAnnotateV3Pipeline:
 
         from src.egoannotate.mask_propagation import compute_velocity_coherent_contacts
         vel_coherent_contacts = compute_velocity_coherent_contacts(frames)
+        if ext_tactile_info is None:
+            populate_rgb_tactile_proxies(frames, self.cfg.tactile)
+        mesh_hits = gpu_metrics.pop("_mesh_contact_probs", None)
+        if isinstance(mesh_hits, dict) and mesh_hits:
+            hit_kfs = sorted(int(k) for k in mesh_hits.keys())
+            for fr in frames:
+                nearest = min(hit_kfs, key=lambda k: abs(k - fr.frame_idx))
+                if abs(nearest - fr.frame_idx) <= 10:
+                    side_map = mesh_hits.get(nearest) or {}
+                    if "left" in side_map and fr.left_hand.detected:
+                        fr.tactile_left.contact_prob = round(max(float(fr.tactile_left.contact_prob), float(side_map["left"])), 4)
+                    if "right" in side_map and fr.right_hand.detected:
+                        fr.tactile_right.contact_prob = round(max(float(fr.tactile_right.contact_prob), float(side_map["right"])), 4)
+        if vel_coherent_contacts > 0:
+            compute_velocity_coherent_contacts(frames)
+        grasps = extract_grasp_events(frames, self.cfg.behavior)
+        if grasps:
+            for seg in segments:
+                overlapping = [
+                    g for g in grasps
+                    if g.release_frame >= seg.start_frame and g.onset_frame <= seg.end_frame
+                ]
+                if overlapping:
+                    seg.grasp_type = getattr(overlapping[0], 'feix_taxonomy', 'unknown')
+        scene_graph = build_scene_graph_and_affordances(frames, grasps, sparse_pts)
         contact_counts = annotate_contact_and_tactile_events(frames)
         populate_canonical_delta_actions(frames)
         segments = enforce_gap_free_hierarchical_segments(frames, segments, language)

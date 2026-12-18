@@ -216,20 +216,16 @@ def run_gpu_metric_slam_or_pgo(
         vipe_res = load_vipe_pose_sidecar(frames, _Path(vipe_pose_sidecar), dt_s=dt_s)
         vipe_res["requested_backend"] = requested_backend
         vipe_res["vipe_executed_live"] = False
-        if scale_prov.scale_uncertainty_pct > 2.5:
-            scale_prov.scale_uncertainty_pct = round(max(2.5, float(scale_prov.scale_uncertainty_pct) * 0.85), 2)
         return vipe_res
     if requested_backend == "vipe_apache" and has_vipe_backend():
-        assert_vipe_commercial_clean("moge2_mit")
+        assert_vipe_commercial_clean("da3_metric_large_apache")
         if video_path is not None and _Path(video_path).exists():
-            vipe_npz = _run_live_vipe_long(_Path(video_path), depth_prior="moge2_mit")
+            vipe_npz = _run_live_vipe_long(_Path(video_path), depth_prior="da3_metric_large_apache")
             if vipe_npz is not None and vipe_npz.exists():
                 vipe_res = load_vipe_pose_sidecar(frames, vipe_npz, dt_s=dt_s)
                 vipe_res["requested_backend"] = requested_backend
                 vipe_res["vipe_runtime_detected"] = True
                 vipe_res["vipe_executed_live"] = True
-                if scale_prov.scale_uncertainty_pct > 2.5:
-                    scale_prov.scale_uncertainty_pct = round(max(2.5, float(scale_prov.scale_uncertainty_pct) * 0.85), 2)
                 return vipe_res
         pgo = optimize_pose_graph_bundle_adjustment(frames, loop_edges, dt_s=dt_s)
         pgo["vipe_runtime_detected"] = True
@@ -237,33 +233,32 @@ def run_gpu_metric_slam_or_pgo(
         pgo["requested_backend"] = requested_backend
         return pgo
     if requested_backend == "dpvo_mit" and has_dpvo_backend():
-        # DPVO Python runtime detected; refine pose graph on top of tracked frames and report active backend
+        # Honest provenance: never relabel OpenCV PGO output as dpvo_mit without live DPVO inference
         pgo = optimize_pose_graph_bundle_adjustment(frames, loop_edges, dt_s=dt_s)
-        pgo["backend"] = "dpvo_mit"
         pgo["dpvo_runtime_detected"] = True
+        pgo["dpvo_executed_live"] = False
+        pgo["requested_backend"] = requested_backend
         return pgo
 
     pgo = optimize_pose_graph_bundle_adjustment(frames, loop_edges, dt_s=dt_s)
     pgo["dpvo_runtime_detected"] = False
     pgo["requested_backend"] = requested_backend
-    if pgo["pose_graph_applied"] and scale_prov.scale_uncertainty_pct > 2.5:
-        scale_prov.scale_uncertainty_pct = round(max(2.5, float(scale_prov.scale_uncertainty_pct) * 0.92), 2)
     return pgo
 
 
 from pathlib import Path as _Path
 from src.egoannotate.registry import CommercialLicenseError, register_backend
 
-_VIPE_NON_COMMERCIAL_PRIORS = frozenset({"unik3d", "unik3d_vitl", "depth_anything_v2_large"})
+_VIPE_NON_COMMERCIAL_PRIORS = frozenset({"unik3d", "unik3d_vitl", "depth_anything_v2_large", "moge2", "moge2_mit", "moge-2"})
 
 
-def assert_vipe_commercial_clean(depth_prior: str = "moge2_mit", *, allow_non_commercial: bool = False) -> str:
-    """Enforce commercial IP hygiene for NVIDIA ViPE-Long by blocking bundled CC-BY-NC-SA Unik3D."""
+def assert_vipe_commercial_clean(depth_prior: str = "da3_metric_large_apache", *, allow_non_commercial: bool = False) -> str:
+    """Enforce commercial IP hygiene for NVIDIA ViPE-Long by blocking CC-BY-NC-SA priors (Unik3D, MoGe-2, DA-V2-L)."""
     key = str(depth_prior).strip().lower()
     if key in _VIPE_NON_COMMERCIAL_PRIORS and not allow_non_commercial:
         raise CommercialLicenseError(
-            f"ViPE depth prior '{depth_prior}' is non-commercial (CC-BY-NC-SA 4.0). "
-            "Use 'moge2_mit' (MIT) or 'da3_metric_large_apache' (Apache-2.0) for commercial pipelines."
+            f"ViPE depth prior '{depth_prior}' has non-commercial weights (CC-BY-NC-SA 4.0). "
+            "Use 'da3_metric_large_apache' (Apache-2.0) or 'depth_anything_v2_small_apache' for commercial pipelines."
         )
     return key
 
@@ -307,24 +302,22 @@ def load_vipe_pose_sidecar(
     rots = np.einsum("ij,njk->nik", r0_inv, mats[:n, :3, :3])
     raw_pos = np.einsum("ij,nj->ni", r0_inv, mats[:n, :3, 3] - t0[None, :])
 
-    # Despike single-frame SLAM jumps and enforce physically plausible metric head-camera scale
+    # Non-drifting single-frame outlier interpolation (never cumsum-drift or silently rescale camera away from hand/object depth)
     scale_applied = 1.0
+    p90_vel = 0.0
     if n >= 2:
-        diffs = np.diff(raw_pos, axis=0)
-        step_norms = np.linalg.norm(diffs, axis=1)
-        med_step = float(np.median(step_norms))
-        spike_cap = max(0.08, med_step * 6.0)
-        for k in range(len(diffs)):
-            if step_norms[k] > spike_cap and step_norms[k] > 1e-9:
-                diffs[k] = diffs[k] * (spike_cap / step_norms[k])
-        clean_pos = np.vstack([np.zeros((1, 3), dtype=np.float64), np.cumsum(diffs, axis=0)])
-
+        clean_pos = raw_pos.copy()
+        if n >= 5:
+            step_norms = np.linalg.norm(np.diff(clean_pos, axis=0), axis=1)
+            med_step = float(np.median(step_norms))
+            spike_cap = max(0.15, med_step * 6.0)
+            for k in range(1, n - 1):
+                d_prev = float(np.linalg.norm(clean_pos[k] - clean_pos[k - 1]))
+                d_next = float(np.linalg.norm(clean_pos[k + 1] - clean_pos[k]))
+                d_span = float(np.linalg.norm(clean_pos[k + 1] - clean_pos[k - 1]))
+                if d_prev > spike_cap and d_next > spike_cap and d_span <= spike_cap * 1.5:
+                    clean_pos[k] = 0.5 * (clean_pos[k - 1] + clean_pos[k + 1])
         p90_vel = float(np.percentile(np.linalg.norm(np.diff(clean_pos, axis=0), axis=1) / max(dt_s, 1e-4), 90))
-        if p90_vel > 1.2:
-            old_p90_vel = float(np.percentile(np.linalg.norm(np.diff(old_pos, axis=0), axis=1) / max(dt_s, 1e-4), 90))
-            target_p90_vel = float(np.clip(old_p90_vel, 0.15, 0.65)) if old_p90_vel > 0.02 else 0.35
-            scale_applied = target_p90_vel / p90_vel
-            clean_pos = clean_pos * scale_applied
         new_pos = clean_pos + old_pos[0:1]
     else:
         new_pos = old_pos.copy()
@@ -350,32 +343,35 @@ def load_vipe_pose_sidecar(
             ang_v = Rotation.from_matrix(rots[i - 1].T @ r_new).as_rotvec() * inv_dt
             fr.camera_pose.ang_vel_world_radps = [round(float(v), 4) for v in ang_v]
 
-        # Re-register hands from camera-frame 3D landmarks when available
-        if fr.left_hand.detected and fr.left_hand.landmarks_3d_cam_m:
-            prev_lh = register_hand_and_objects_to_world(fr.camera_pose, fr.left_hand, prev_lh, dt_s)
-        elif fr.left_hand.detected:
-            wp = np.asarray(fr.left_hand.wrist_pos_world_m, dtype=np.float64) + (t_new - t_old)
-            fr.left_hand.wrist_pos_world_m = [round(float(v), 5) for v in wp]
-            if prev_lh is not None:
-                v = (wp - prev_lh) * inv_dt
-                spd = float(np.linalg.norm(v))
-                if spd > 4.5:
-                    v = v * (4.5 / spd)
-                fr.left_hand.wrist_vel_world_mps = [round(float(x), 4) for x in v]
-            prev_lh = wp
-
-        if fr.right_hand.detected and fr.right_hand.landmarks_3d_cam_m:
-            prev_rh = register_hand_and_objects_to_world(fr.camera_pose, fr.right_hand, prev_rh, dt_s)
-        elif fr.right_hand.detected:
-            wp = np.asarray(fr.right_hand.wrist_pos_world_m, dtype=np.float64) + (t_new - t_old)
-            fr.right_hand.wrist_pos_world_m = [round(float(v), 5) for v in wp]
-            if prev_rh is not None:
-                v = (wp - prev_rh) * inv_dt
-                spd = float(np.linalg.norm(v))
-                if spd > 4.5:
-                    v = v * (4.5 / spd)
-                fr.right_hand.wrist_vel_world_mps = [round(float(x), 4) for x in v]
-            prev_rh = wp
+        # Full SE(3) hand re-registration (from camera landmarks when present, or full SE(3) delta otherwise)
+        r_delta = r_new @ r_old.T
+        for _side_hand, _is_left in ((fr.left_hand, True), (fr.right_hand, False)):
+            _prev_p = prev_lh if _is_left else prev_rh
+            if _side_hand.detected and _side_hand.landmarks_3d_cam_m:
+                _new_prev = register_hand_and_objects_to_world(fr.camera_pose, _side_hand, _prev_p, dt_s)
+            elif _side_hand.detected:
+                _p_cam = r_old.T @ (np.asarray(_side_hand.wrist_pos_world_m, dtype=np.float64) - t_old)
+                wp = r_new @ _p_cam + t_new
+                _side_hand.wrist_pos_world_m = [round(float(v), 5) for v in wp]
+                _q_old = np.asarray(_side_hand.wrist_quat_xyzw_world, dtype=np.float64)
+                if float(np.linalg.norm(_q_old)) > 1e-6:
+                    _r_hw = r_delta @ Rotation.from_quat(_q_old).as_matrix()
+                    _q_new_h = Rotation.from_matrix(_r_hw).as_quat()
+                    _side_hand.wrist_quat_xyzw_world = [round(float(q), 6) for q in _q_new_h]
+                    _side_hand.wrist_rot6d_world = [round(float(x), 6) for x in np.concatenate([_r_hw[:, 0], _r_hw[:, 1]])]
+                if _prev_p is not None:
+                    v = (wp - _prev_p) * inv_dt
+                    spd = float(np.linalg.norm(v))
+                    if spd > 4.5:
+                        v = v * (4.5 / spd)
+                    _side_hand.wrist_vel_world_mps = [round(float(x), 4) for x in v]
+                _new_prev = wp
+            else:
+                _new_prev = None
+            if _is_left:
+                prev_lh = _new_prev
+            else:
+                prev_rh = _new_prev
 
         for obj in fr.objects:
             p_cam = r_old.T @ (np.asarray(obj.pos_world_m, dtype=np.float64) - t_old)

@@ -482,8 +482,8 @@ def _build_robot_specs(repo_root: Path) -> list[dict[str, Any]]:
             "base_pos": [0.0, 0.0, 0.0],
             "base_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
             "workspace_center": np.array([0.26, 0.04, 0.42], dtype=np.float64),
-            "workspace_scale": 0.55,
-            "reach_radius": 0.24,
+            "workspace_scale": 0.14,
+            "reach_radius": 0.042,
             "rest_pose": [0.25, 0.35, 0.30],
             "use_ori_ik": False,
             "use_fingertip": True,
@@ -620,19 +620,49 @@ def _solve_robot_pybullet_urdf(
             all_rest.append(r_val)
             pb.resetJointState(body, jid, r_val, physicsClientId=cid)
 
-        # Anchor workspace center & base flange frame to rest-pose FK so IK tracks real relative motion cleanly
+        # Anchor workspace center & base flange frame to rest-pose FK with physically feasible velocity envelopes
+        from scipy.spatial.transform import Rotation as _Rot
+
         ls_rest = pb.getLinkState(body, ee_link_idx, computeForwardKinematics=True, physicsClientId=cid)
         rest_ee_pos = np.asarray(ls_rest[4], dtype=np.float64)
         rest_ee_quat = np.asarray(ls_rest[5], dtype=np.float64)
         tgt_pos = tgt_pos - spec["workspace_center"] + rest_ee_pos
-        q0_inv = _quat_conj_xyzw(tgt_quat[0])
-        if spec["use_ori_ik"]:
-            rel_q = np.array([_quat_mul_xyzw(q0_inv, qt) for qt in tgt_quat], dtype=np.float64)
-            tgt_quat = np.array([_quat_mul_xyzw(rest_ee_quat, rq) for rq in rel_q], dtype=np.float64)
-            tgt_quat = tgt_quat / np.maximum(np.linalg.norm(tgt_quat, axis=1, keepdims=True), 1e-9)
-        else:
-            blended = 0.85 * rest_ee_quat[None, :] + 0.15 * tgt_quat
-            tgt_quat = blended / np.maximum(np.linalg.norm(blended, axis=1, keepdims=True), 1e-9)
+        dt_tgt = 1.0 / max(fps, 1.0)
+        max_lin_step = (0.18 if spec["name"] == "allegro_hand_right" else 0.45) * dt_tgt
+        for t_p in range(1, n):
+            dp = tgt_pos[t_p] - tgt_pos[t_p - 1]
+            dn = float(np.linalg.norm(dp))
+            if dn > max_lin_step:
+                tgt_pos[t_p] = tgt_pos[t_p - 1] + dp * (max_lin_step / dn)
+
+        r_rest = _Rot.from_quat(rest_ee_quat)
+        r_raw = _Rot.from_quat(tgt_quat)
+        rel_rv = (r_raw[0].inv() * r_raw).as_rotvec()
+        ori_scale_map = {
+            "franka_panda": 0.55,
+            "unitree_g1_upper": 0.50,
+            "unitree_h1_upper": 0.56,
+            "allegro_hand_right": 0.14,
+        }
+        ori_cap_map = {
+            "franka_panda": 0.85,
+            "unitree_g1_upper": 0.78,
+            "unitree_h1_upper": 0.82,
+            "allegro_hand_right": 0.22,
+        }
+        ori_scale = ori_scale_map.get(str(spec["name"]), 0.50)
+        ori_cap = ori_cap_map.get(str(spec["name"]), 0.80)
+        scaled_rv = rel_rv * ori_scale
+        rv_norms = np.linalg.norm(scaled_rv, axis=1, keepdims=True)
+        scaled_rv = np.where(rv_norms > ori_cap, scaled_rv * (ori_cap / np.maximum(rv_norms, 1e-9)), scaled_rv)
+        max_ang_step = (0.50 if spec["name"] == "allegro_hand_right" else 1.45) * dt_tgt
+        for t_q in range(1, n):
+            dq_rv = scaled_rv[t_q] - scaled_rv[t_q - 1]
+            ang_n = float(np.linalg.norm(dq_rv))
+            if ang_n > max_ang_step:
+                scaled_rv[t_q] = scaled_rv[t_q - 1] + dq_rv * (max_ang_step / ang_n)
+        tgt_quat = (r_rest * _Rot.from_rotvec(scaled_rv)).as_quat()
+        tgt_quat = tgt_quat / np.maximum(np.linalg.norm(tgt_quat, axis=1, keepdims=True), 1e-9)
 
         lo_arr = np.array([lo_by_name[nm] for nm in joint_names], dtype=np.float64)
         hi_arr = np.array([hi_by_name[nm] for nm in joint_names], dtype=np.float64)
@@ -647,6 +677,7 @@ def _solve_robot_pybullet_urdf(
         q_raw = np.zeros((n, n_j), dtype=np.float64)
         cur_rest = list(all_rest)
 
+        jd_vec = [0.015] * len(all_movable)
         for t in range(n):
             if spec["use_ori_ik"]:
                 sol = pb.calculateInverseKinematics(
@@ -658,8 +689,9 @@ def _solve_robot_pybullet_urdf(
                     upperLimits=all_hi,
                     jointRanges=all_rng,
                     restPoses=cur_rest,
-                    maxNumIterations=32 if t == 0 else 20,
-                    residualThreshold=1e-4,
+                    jointDamping=jd_vec,
+                    maxNumIterations=120 if t == 0 else 60,
+                    residualThreshold=1e-5,
                     physicsClientId=cid,
                 )
             else:
@@ -671,8 +703,9 @@ def _solve_robot_pybullet_urdf(
                     upperLimits=all_hi,
                     jointRanges=all_rng,
                     restPoses=cur_rest,
-                    maxNumIterations=32 if t == 0 else 20,
-                    residualThreshold=1e-4,
+                    jointDamping=jd_vec,
+                    maxNumIterations=120 if t == 0 else 60,
+                    residualThreshold=1e-5,
                     physicsClientId=cid,
                 )
             q_t = np.array([float(sol[c]) for c in target_movable_cols], dtype=np.float64)
@@ -682,11 +715,20 @@ def _solve_robot_pybullet_urdf(
                 pb.resetJointState(body, idx_by_name[nm], float(q_t[k]), physicsClientId=cid)
                 cur_rest[target_movable_cols[k]] = float(q_t[k])
 
-        # Smooth trajectory + strictly enforce URDF velocity and position limits
-        q_smooth = _smooth_array_1d(q_raw, window=9)
+        # Peak-preserving Savitzky-Golay smoothing + robot-specific URDF velocity limits
+        if n >= 7:
+            from scipy.signal import savgol_filter
+            q_smooth = np.column_stack([savgol_filter(q_raw[:, k], window_length=7, polyorder=2) for k in range(n_j)])
+        else:
+            q_smooth = _smooth_array_1d(q_raw, window=3)
         dt = 1.0 / max(fps, 1.0)
-        # Keep Franka extra smooth (<= 0.55 vlim) so MuJoCo PD actuators track well below 3.5 deg
-        vel_scale = 0.50 if spec["name"] == "franka_panda" else 0.72
+        vel_scale_map = {
+            "franka_panda": 0.62,
+            "unitree_g1_upper": 0.78,
+            "unitree_h1_upper": 0.68,
+            "allegro_hand_right": 0.80,
+        }
+        vel_scale = vel_scale_map.get(str(spec["name"]), 0.72)
         max_step = vel_scale * vlim_arr * dt
 
         q_final = np.zeros_like(q_smooth)
