@@ -147,8 +147,12 @@ class VideoActionChunkPolicy(nn.Module):
             nn.Dropout(0.15),
             nn.Linear(d_model, self.chunk_size * self.action_dim),
         )
-        nn.init.normal_(self.action_head[-1].weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.action_head[-1].bias)
+        _init_w = self.action_head[-1].weight
+        if isinstance(_init_w, torch.Tensor):
+            nn.init.normal_(_init_w, mean=0.0, std=0.02)
+        _init_b = self.action_head[-1].bias
+        if isinstance(_init_b, torch.Tensor):
+            nn.init.zeros_(_init_b)
         self.persist_gate = nn.Parameter(torch.zeros(1, 1, self.action_dim))
 
     def forward(
