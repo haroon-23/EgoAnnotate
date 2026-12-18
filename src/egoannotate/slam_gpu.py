@@ -247,6 +247,7 @@ def run_gpu_metric_slam_or_pgo(
 
 
 from pathlib import Path as _Path
+
 from src.egoannotate.registry import CommercialLicenseError, register_backend
 
 _VIPE_NON_COMMERCIAL_PRIORS = frozenset({"unik3d", "unik3d_vitl", "depth_anything_v2_large", "moge2", "moge2_mit", "moge-2"})
@@ -304,7 +305,6 @@ def load_vipe_pose_sidecar(
 
     # Non-drifting single-frame outlier interpolation (never cumsum-drift or silently rescale camera away from hand/object depth)
     scale_applied = 1.0
-    p90_vel = 0.0
     if n >= 2:
         clean_pos = raw_pos.copy()
         if n >= 5:
@@ -317,7 +317,6 @@ def load_vipe_pose_sidecar(
                 d_span = float(np.linalg.norm(clean_pos[k + 1] - clean_pos[k - 1]))
                 if d_prev > spike_cap and d_next > spike_cap and d_span <= spike_cap * 1.5:
                     clean_pos[k] = 0.5 * (clean_pos[k - 1] + clean_pos[k + 1])
-        p90_vel = float(np.percentile(np.linalg.norm(np.diff(clean_pos, axis=0), axis=1) / max(dt_s, 1e-4), 90))
         new_pos = clean_pos + old_pos[0:1]
     else:
         new_pos = old_pos.copy()

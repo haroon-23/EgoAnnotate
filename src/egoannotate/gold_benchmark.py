@@ -1,9 +1,12 @@
 """Blind human-labelled gold-set scaffolder & G05/G18 calibration benchmark harness."""
 from __future__ import annotations
-import csv, json
+
+import csv
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 
 DEFAULT_GOLD_THRESHOLDS: dict[str, float] = {
@@ -32,7 +35,7 @@ def build_pipeline_eval_view(episode_dir: Path) -> dict[str, Any]:
                 if "image_size" not in existing and existing.get("image_size_wh"):
                     existing["image_size"] = existing["image_size_wh"]
                 return existing
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
     rep = json.loads((ep_dir / "run_report.json").read_text(encoding="utf-8"))
     vid = rep.get("video") or {}
@@ -155,6 +158,7 @@ def evaluate_episode_against_gold(episode_dir: Path, gold_json_path: Path, *, th
 def _extract_sampled_frames_b64(episode_dirs: list[Path] | None, gold_raw: dict[str, Any]) -> dict[str, dict[str, str]]:
     """Extract base64-encoded JPEG thumbnails for sampled blind-gold frames so annotators click directly on real pixels."""
     import base64
+
     import cv2
 
     out: dict[str, dict[str, str]] = {}
@@ -166,7 +170,7 @@ def _extract_sampled_frames_b64(episode_dirs: list[Path] | None, gold_raw: dict[
         if rp.exists():
             try:
                 ep_map[str(json.loads(rp.read_text(encoding="utf-8")).get("episode_id", Path(d).name))] = Path(d)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 ep_map[Path(d).name] = Path(d)
         else:
             ep_map[Path(d).name] = Path(d)
@@ -191,7 +195,7 @@ def _extract_sampled_frames_b64(episode_dirs: list[Path] | None, gold_raw: dict[
                     continue
                 h, w = bgr.shape[:2]
                 if w > 540:
-                    nh = max(2, int(round(h * (540.0 / w))))
+                    nh = max(2, round(h * (540.0 / w)))
                     bgr = cv2.resize(bgr, (540, nh), interpolation=cv2.INTER_AREA)
                 ok_enc, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
                 if ok_enc:

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
 import queue
 import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1124,7 +1125,7 @@ class _AsyncFfmpegPipe:
                 if buf is None:
                     break
                 self._proc.stdin.write(buf)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001
             self._err = exc
         finally:
             try:
@@ -1213,7 +1214,7 @@ def _draw_hand_skeleton_overlay(
         (5, 9, 13, 17),
     )
     for chain in chains:
-        for a, b in zip(chain[:-1], chain[1:]):
+        for a, b in itertools.pairwise(chain):
             if a < len(pts) and b < len(pts):
                 cv2.line(img, pts[a], pts[b], color, 2, cv2.LINE_AA)
     for pt in pts:
@@ -1253,8 +1254,8 @@ def _render_distinct_deliverables(
     # Pre-index segment caption by frame
     seg_caption_by_frame = [ir.language.task_goal] * max(n_frames, 1)
     for seg in prepared.normalized_segments:
-        f0 = max(0, int(round(seg["start_s"] * fps)))
-        f1 = min(n_frames - 1, int(round(seg["end_s"] * fps)))
+        f0 = max(0, round(seg["start_s"] * fps))
+        f1 = min(n_frames - 1, round(seg["end_s"] * fps))
         for fi in range(f0, f1 + 1):
             seg_caption_by_frame[fi] = seg["caption"]
 
@@ -1270,7 +1271,7 @@ def _render_distinct_deliverables(
     if h > 540:
         ov_sc = 540.0 / float(h)
         ov_h = 540
-        ov_w = max(2, int(round(w * ov_sc)) & ~1)
+        ov_w = max(2, round(w * ov_sc) & ~1)
     else:
         ov_w, ov_h = w - (w % 2), h - (h % 2)
     ov_sx = float(ov_w) / max(float(w), 1.0)
@@ -1340,8 +1341,8 @@ def _render_distinct_deliverables(
             cv2.rectangle(me_template, (qx + 370, by), (qx + 600, by + 18), (40, 48, 58), -1)
 
     sc_sbs = min(sbs_half_w / max(w, 1), sbs_h / max(h, 1))
-    nw_s = max(2, min(sbs_half_w, int(round(w * sc_sbs))))
-    nh_s = max(2, min(sbs_h, int(round(h * sc_sbs))))
+    nw_s = max(2, min(sbs_half_w, round(w * sc_sbs)))
+    nh_s = max(2, min(sbs_h, round(h * sc_sbs)))
     ox_s, oy_s = (sbs_half_w - nw_s) // 2, (sbs_h - nh_s) // 2
     lw_uv = np.stack(
         [
@@ -1399,10 +1400,10 @@ def _render_distinct_deliverables(
                 _draw_hand_skeleton_overlay(ov, fr.left_hand, (255, 180, 50), "L", ov_sx, ov_sy)
                 _draw_hand_skeleton_overlay(ov, fr.right_hand, (60, 255, 110), "R", ov_sx, ov_sy)
                 for obj in fr.objects[:4]:
-                    x1 = int(round(obj.bbox_xyxy[0] * ov_sx))
-                    y1 = int(round(obj.bbox_xyxy[1] * ov_sy))
-                    x2 = int(round(obj.bbox_xyxy[2] * ov_sx))
-                    y2 = int(round(obj.bbox_xyxy[3] * ov_sy))
+                    x1 = round(obj.bbox_xyxy[0] * ov_sx)
+                    y1 = round(obj.bbox_xyxy[1] * ov_sy)
+                    x2 = round(obj.bbox_xyxy[2] * ov_sx)
+                    y2 = round(obj.bbox_xyxy[3] * ov_sy)
                     cv2.rectangle(ov, (x1, y1), (x2, y2), (0, 215, 255), 2)
                     cv2.putText(
                         ov,

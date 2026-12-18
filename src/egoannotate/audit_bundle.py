@@ -1,9 +1,14 @@
 """One-command tamper-evident audit bundle (`AUDIT_CERTIFICATE.json` + `AUDIT_SUMMARY.md`) for automated/human auditors."""
 from __future__ import annotations
-import hashlib, json, subprocess, sys
+
+import hashlib
+import json
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
 from src.egoannotate.groot_bridge import validate_groot_modality_json
 from src.egoannotate.policy_gate import validate_lerobot_v3_dataset
 
@@ -138,7 +143,7 @@ def generate_audit_bundle(
     if isinstance(smoke, dict) and isinstance(smoke.get("parquet"), str):
         try:
             smoke["parquet"] = str(Path(smoke["parquet"]).resolve().relative_to(tdir))
-        except Exception:
+        except Exception:  # noqa: BLE001
             smoke["parquet"] = Path(smoke["parquet"]).name
     try:
         target_label = str(tdir.relative_to(root))

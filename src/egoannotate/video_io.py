@@ -74,7 +74,7 @@ def probe_video_ffprobe(video_path: Path) -> dict[str, Any]:
                 break
     if raw_rot is not None:
         try:
-            rot_deg = int(round(float(raw_rot)))
+            rot_deg = round(float(raw_rot))
         except (TypeError, ValueError):
             rot_deg = 0
     if abs(rot_deg) % 180 == 90:
@@ -558,7 +558,7 @@ def normalize_frame_orientation_and_sdr(
 def project_equirectangular_to_rectilinear(bgr: np.ndarray, fov_h_deg: float = 95.0) -> np.ndarray:
     """Project a 360-degree equirectangular frame (2:1) to a clean forward-facing rectilinear view."""
     h_src, w_src = bgr.shape[:2]
-    out_w, out_h = max(64, w_src // 2), max(64, int(round((w_src // 2) * 9.0 / 16.0)))
+    out_w, out_h = max(64, w_src // 2), max(64, round((w_src // 2) * 9.0 / 16.0))
     f = (out_w * 0.5) / math.tan(math.radians(max(30.0, min(140.0, fov_h_deg)) * 0.5))
     xs = (np.arange(out_w, dtype=np.float32) - out_w * 0.5) / f
     ys = (np.arange(out_h, dtype=np.float32) - out_h * 0.5) / f

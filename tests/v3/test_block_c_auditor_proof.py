@@ -1,7 +1,10 @@
 """Block C verification: real MP4 packet PTS & visual checks, degradations ledger, strict IP gate & audit-bundle."""
 from __future__ import annotations
-import json, subprocess
+
+import json
+import subprocess
 from pathlib import Path
+
 from src.egoannotate.audit_bundle import generate_audit_bundle
 from src.egoannotate.cli import build_parser
 from src.egoannotate.config import load_config

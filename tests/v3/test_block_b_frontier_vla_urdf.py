@@ -1,8 +1,10 @@
 """Block B verification: relative_stats.json (H=16), GR00T v2.1 bridge, LeRobot delta_timestamps, custom URDF onboarding & 16-step val."""
 from __future__ import annotations
-import json, subprocess
+
+import json
+import subprocess
 from pathlib import Path
-import torch
+
 from src.egoannotate.cli import build_parser
 from src.egoannotate.config import load_config
 from src.egoannotate.groot_bridge import export_groot_v2_bridge, validate_groot_modality_json

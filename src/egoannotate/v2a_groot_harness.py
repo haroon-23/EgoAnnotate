@@ -15,7 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.egoannotate.groot_bridge import validate_groot_modality_json, write_relative_stats_json
@@ -330,7 +330,7 @@ def run_v2a_benchmark(
     n_rows = len(states)
     eff_horizon = max(2, min(int(horizon), max(2, n_rows // 4)))
     valid_starts: list[int] = []
-    for i in range(0, n_rows - eff_horizon):
+    for i in range(n_rows - eff_horizon):
         if ep_ids[i] == ep_ids[i + eff_horizon - 1]:
             valid_starts.append(i)
     if len(valid_starts) > max_samples:
@@ -378,7 +378,7 @@ def run_v2a_benchmark(
     uniq_eps = sorted(set(start_eps))
     split_strategy = "single_episode_chronological"
     if len(uniq_eps) >= 2:
-        n_val_eps = max(1, int(round(len(uniq_eps) * 0.2)))
+        n_val_eps = max(1, round(len(uniq_eps) * 0.2))
         val_ep_set = set(uniq_eps[-n_val_eps:])
         tr_pos = [idx for idx, e in enumerate(start_eps) if e not in val_ep_set]
         va_pos = [idx for idx, e in enumerate(start_eps) if e in val_ep_set]
@@ -392,9 +392,9 @@ def run_v2a_benchmark(
             split = len(tr_pos)
             split_strategy = "held_out_episode"
         else:
-            split = max(4, min(len(valid_starts) - 2, int(round(len(valid_starts) * 0.8))))
+            split = max(4, min(len(valid_starts) - 2, round(len(valid_starts) * 0.8)))
     else:
-        split = max(4, min(len(valid_starts) - 2, int(round(len(valid_starts) * 0.8))))
+        split = max(4, min(len(valid_starts) - 2, round(len(valid_starts) * 0.8)))
     s_mean = obs_x[:split].mean(axis=0, keepdims=True)
     raw_s_std = obs_x[:split].std(axis=0, keepdims=True)
     s_std = np.where(raw_s_std < 1e-3, 1.0, raw_s_std)

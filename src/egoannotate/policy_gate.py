@@ -29,7 +29,7 @@ def _check_mp4_visual_integrity(mp4_path: Path, sample_count: int = 8) -> dict[s
     grays: list[np.ndarray] = []
     black = 0
     try:
-        for fi in sorted(set(int(x) for x in idxs)):
+        for fi in sorted({int(x) for x in idxs}):
             cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
             ok, bgr = cap.read()
             if not ok or bgr is None or bgr.size == 0:

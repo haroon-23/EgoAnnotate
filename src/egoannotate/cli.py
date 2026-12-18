@@ -8,6 +8,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from src.egoannotate.api import annotate_video, export_qa_artifacts, validate_robot_replay, verify_policy_training
 from src.egoannotate.batch_orchestrator import MultiGPUBatchOrchestrator
@@ -355,7 +356,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         import shutil
         import xml.etree.ElementTree as ET
+
         import torch
+
         from src.egoannotate.privacy_v3 import probe_nvenc_available
 
         for mod_name in _PLUGIN_MODULES:

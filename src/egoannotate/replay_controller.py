@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +97,7 @@ def resample_c2_controller_trajectory(
             t_rel[i] = t_rel[i - 1] + 1e-4
 
     duration = float(t_rel[-1])
-    n_out = max(2, int(round(duration * hz)) + 1)
+    n_out = max(2, round(duration * hz) + 1)
     t_out = np.linspace(0.0, duration, n_out, dtype=np.float64)
 
     bc = "clamped" if clamp_endpoints else "not-a-knot"
@@ -786,10 +786,10 @@ def export_robot_controller_bundle(
 
     for (emb_name, traj, _urdf_p, _spec, _mtz), res in zip(jobs, job_results, strict=True):
         arrays = res.pop("_arrays")
-        matched_cols = set(int(c) for c in res.pop("matched_source_cols", []))
+        matched_cols = {int(c) for c in res.pop("matched_source_cols", [])}
         aux_cols = [c for c in range(len(traj.joint_names)) if c not in matched_cols]
         aux_joint_names = [traj.joint_names[c] for c in aux_cols]
-        n_ctrl_steps = int(len(arrays["timestamps_s"]))
+        n_ctrl_steps = len(arrays["timestamps_s"])
         if aux_cols and traj.qpos.shape[0] > 0:
             q_aux_raw = np.asarray(traj.qpos[:, aux_cols], dtype=np.float64)
             _, aux_pos, aux_vel, _, _ = resample_c2_controller_trajectory(

@@ -1,8 +1,12 @@
 """Frontier VLA utilities: H=16 relative action-chunk stats, strict GR00T modality validator & lossless v2.1 bridge."""
 from __future__ import annotations
-import json, shutil, subprocess
+
+import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -40,7 +44,7 @@ def write_relative_stats_json(dataset_dir: Path, *, horizon: int = 16) -> dict[s
     candidate_cols = [
         c for c in tables[0].column_names
         if c in ("observation.state", "observation.state_ego_gravity", "action", "action.canonical_delta", "action.chunk_relative_se3")
-        or (c.startswith("retargeted.") and (c.endswith(".qpos") or c.endswith(".action")))
+        or (c.startswith("retargeted.") and (c.endswith((".qpos", ".action"))))
     ]
     rel_stats: dict[str, Any] = {"horizon": int(horizon), "features": {}}
     for col in candidate_cols:

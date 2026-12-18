@@ -31,6 +31,10 @@ from src.egoannotate.geometry_world import (
     register_hand_and_objects_to_world,
     register_objects_to_world,
 )
+from src.egoannotate.metric_sensors import (
+    apply_hardware_imu_gravity_alignment,
+    fuse_metric_depth_stream,
+)
 from src.egoannotate.perception_hands import (
     MediaPipeHandTracker,
     MediaPipeUpperBodyTracker,
@@ -42,6 +46,7 @@ from src.egoannotate.perception_hands_rtmw import (
 )
 from src.egoannotate.perception_objects import OpenCVManipulatedObjectTracker
 from src.egoannotate.quality import score_episode_quality
+from src.egoannotate.replay_controller import export_robot_controller_bundle
 from src.egoannotate.retargeting_v3 import retarget_all_configured_embodiments
 from src.egoannotate.robot_contracts import (
     annotate_contact_and_tactile_events,
@@ -60,11 +65,6 @@ from src.egoannotate.tactile import (
     ingest_external_tactile_stream,
     populate_rgb_tactile_proxies,
 )
-from src.egoannotate.metric_sensors import (
-    apply_hardware_imu_gravity_alignment,
-    fuse_metric_depth_stream,
-)
-from src.egoannotate.replay_controller import export_robot_controller_bundle
 from src.egoannotate.video_io import VideoStreamReader, compute_frame_image_quality
 
 
@@ -478,7 +478,7 @@ class EgoAnnotateV3Pipeline:
                                         bbox_xyxy=list(td["bbox_xyxy"]), role=role_clean,  # type: ignore[arg-type]
                                     ))
 
-            top_labels = sorted(label_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
+            _top_labels = sorted(label_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
             metrics["grounding_dino"] = {
                 "keyframes": len(kf_bgrs),
                 "total_frames": len(frames),
@@ -491,7 +491,9 @@ class EgoAnnotateV3Pipeline:
                 "top_labels": dict(sorted(label_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]),
                 "wall_s": round(time.perf_counter() - t0, 2),
             }
-            import os as _os, torch as _th
+            import os as _os
+
+            import torch as _th
             _pin_vram = _os.environ.get("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS") == "1" and _th.cuda.is_available() and _th.cuda.get_device_properties(0).total_memory >= 20 * (1024 ** 3)
             if constrained_vram and not _pin_vram:
                 del det
@@ -541,7 +543,9 @@ class EgoAnnotateV3Pipeline:
                 **prop_stats,
                 "wall_s": round(time.perf_counter() - t0, 2),
             }
-            import os as _os, torch as _th
+            import os as _os
+
+            import torch as _th
             _pin_vram = _os.environ.get("EGOANNOTATE_STAGE_MAJOR_PIN_MODELS") == "1" and _th.cuda.is_available() and _th.cuda.get_device_properties(0).total_memory >= 20 * (1024 ** 3)
             if constrained_vram and not _pin_vram:
                 del sam21
@@ -623,20 +627,20 @@ class EgoAnnotateV3Pipeline:
                         kf_obj_world_by_tid.setdefault(int(obj_st.track_id), []).append((int(fi), xyz_w))
 
             if kf_obj_world_by_tid:
-                for tid, pts in kf_obj_world_by_tid.items():
-                    pts.sort(key=lambda t: t[0])
+                for pts_list in kf_obj_world_by_tid.values():
+                    pts_list.sort(key=lambda t: t[0])
                 prev_obj_world: dict[int, tuple[float, np.ndarray]] = {}
                 for fr in frames:
                     for obj_st in fr.objects[:3]:
                         tid_i = int(obj_st.track_id)
-                        pts = kf_obj_world_by_tid.get(tid_i)
-                        if not pts:
+                        pts_opt = kf_obj_world_by_tid.get(tid_i)
+                        if not pts_opt:
                             continue
-                        if len(pts) == 1:
-                            interp_w = pts[0][1]
+                        if len(pts_opt) == 1:
+                            interp_w = pts_opt[0][1]
                         else:
-                            xs = np.asarray([p[0] for p in pts], dtype=np.float64)
-                            ys = np.stack([p[1] for p in pts], axis=0)
+                            xs = np.asarray([p[0] for p in pts_opt], dtype=np.float64)
+                            ys = np.stack([p[1] for p in pts_opt], axis=0)
                             interp_w = np.asarray(
                                 [np.interp(float(fr.frame_idx), xs, ys[:, ax]) for ax in range(3)],
                                 dtype=np.float64,
@@ -661,9 +665,9 @@ class EgoAnnotateV3Pipeline:
                 mesh_checked = 0
                 mesh_contacts = 0
                 for fi, bgr, dout in zip(kf_keys, kf_bgrs, depth_outs):
-                    m_obj = kf_obj_masks.get(fi)
+                    obj_mask_kf = kf_obj_masks.get(fi)
                     fr_opt = frames_by_idx.get(fi)
-                    if m_obj is None or fr_opt is None:
+                    if obj_mask_kf is None or fr_opt is None:
                         continue
                     dmap = dout["depth_m"]
                     k_mat = np.asarray(dout["intrinsics_3x3"], dtype=np.float64)
@@ -686,8 +690,8 @@ class EgoAnnotateV3Pipeline:
                         if len(hd.landmarks_2d_px) == 21:
                             z_ratios = []
                             for j_i in (0, 5, 9, 13, 17):
-                                px_u = int(round(hd.landmarks_2d_px[j_i][0] * sx))
-                                px_v = int(round(hd.landmarks_2d_px[j_i][1] * sy))
+                                px_u = round(hd.landmarks_2d_px[j_i][0] * sx)
+                                px_v = round(hd.landmarks_2d_px[j_i][1] * sy)
                                 if 0 <= px_u < dw_m and 0 <= px_v < dh_m:
                                     zm = float(dmap[px_v, px_u])
                                     zh = float(pts_c[j_i, 2])
@@ -695,7 +699,7 @@ class EgoAnnotateV3Pipeline:
                                         z_ratios.append(zm / zh)
                             if z_ratios:
                                 pts_c = pts_c * float(np.clip(np.median(z_ratios), 0.55, 1.45))
-                        cres = compute_3d_hand_mesh_contact_distance_m(pts_c, dmap, m_obj, intr_d)
+                        cres = compute_3d_hand_mesh_contact_distance_m(pts_c, dmap, obj_mask_kf, intr_d)
                         mesh_checked += 1
                         cp = float(cres["contact_prob"])
                         if cp >= 0.45:
@@ -927,7 +931,7 @@ class EgoAnnotateV3Pipeline:
                         seen.add(fi)
                         sharp, luma = compute_frame_image_quality(fr)
                         from src.egoannotate.geometry_world import build_dynamic_hand_mask
-                        dyn_mask = build_dynamic_hand_mask(fr.shape[:2], frames[-1].left_hand, frames[-1].right_hand) if frames else None
+                        dyn_mask = build_dynamic_hand_mask((int(fr.shape[0]), int(fr.shape[1])), frames[-1].left_hand, frames[-1].right_hand) if frames else None
                         cam_pose = vo.step(fr, fi, chunk.chunk_id, dt_s, dynamic_mask=dyn_mask)
                         if egohand_tracker is not None:
                             lh, rh = egohand_tracker.process_frame(fr, ts)
@@ -1089,15 +1093,15 @@ class EgoAnnotateV3Pipeline:
             populate_rgb_tactile_proxies(frames, self.cfg.tactile)
         mesh_hits = gpu_metrics.pop("_mesh_contact_probs", None)
         if isinstance(mesh_hits, dict) and mesh_hits:
-            hit_kfs = sorted(int(k) for k in mesh_hits.keys())
-            for fr in frames:
-                nearest = min(hit_kfs, key=lambda k: abs(k - fr.frame_idx))
-                if abs(nearest - fr.frame_idx) <= 10:
+            hit_kfs = sorted(int(k) for k in mesh_hits)
+            for fr_ann in frames:
+                nearest = min(hit_kfs, key=lambda k: abs(k - fr_ann.frame_idx))
+                if abs(nearest - fr_ann.frame_idx) <= 10:
                     side_map = mesh_hits.get(nearest) or {}
-                    if "left" in side_map and fr.left_hand.detected:
-                        fr.tactile_left.contact_prob = round(max(float(fr.tactile_left.contact_prob), float(side_map["left"])), 4)
-                    if "right" in side_map and fr.right_hand.detected:
-                        fr.tactile_right.contact_prob = round(max(float(fr.tactile_right.contact_prob), float(side_map["right"])), 4)
+                    if "left" in side_map and fr_ann.left_hand.detected:
+                        fr_ann.tactile_left.contact_prob = round(max(float(fr_ann.tactile_left.contact_prob), float(side_map["left"])), 4)
+                    if "right" in side_map and fr_ann.right_hand.detected:
+                        fr_ann.tactile_right.contact_prob = round(max(float(fr_ann.tactile_right.contact_prob), float(side_map["right"])), 4)
         if vel_coherent_contacts > 0:
             compute_velocity_coherent_contacts(frames)
         grasps = extract_grasp_events(frames, self.cfg.behavior)

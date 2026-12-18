@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,7 @@ def _close_cached_privacy_detectors() -> None:
         for det in _PRIV_OPEN_DETECTORS:
             try:
                 det.close()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
         _PRIV_OPEN_DETECTORS.clear()
 
@@ -247,7 +247,7 @@ def _apply_redaction(
     _ = mean_blend, use_gpu
     h, w = img.shape[:2]
     bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
-    pad_eff = min(18, max(6, int(pad), int(round(max(bw, bh) * 0.14))))
+    pad_eff = min(18, max(6, int(pad), round(max(bw, bh) * 0.14)))
     x0 = max(0, box[0] - pad_eff)
     y0 = max(0, box[1] - pad_eff)
     x1 = min(w, box[2] + pad_eff)
@@ -263,12 +263,12 @@ def _apply_redaction(
         sw, sh = max(4, rw // scale), max(4, rh // scale)
         small = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
         sig_s = max(5.0, min(sw, sh) * 0.28, float(sigma) / (scale * 2.0))
-        ks = max(9, (int(round(sig_s * 3.0)) | 1))
+        ks = max(9, (round(sig_s * 3.0) | 1))
         b_small = cv2.GaussianBlur(small, (ks, ks), sigmaX=sig_s, sigmaY=sig_s)
         blurred = cv2.resize(b_small, (rw, rh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
     else:
         sig_f = max(12.0, min(rw, rh) * 0.28, float(sigma) * 0.6)
-        kf = max(15, (int(round(sig_f * 3.0)) | 1))
+        kf = max(15, (round(sig_f * 3.0) | 1))
         blurred = cv2.GaussianBlur(roi, (kf, kf), sigmaX=sig_f, sigmaY=sig_f).astype(np.float32)
 
     mask: np.ndarray = np.zeros((rh, rw), dtype=np.float32)
@@ -381,13 +381,13 @@ def _detect_face_boxes_split(
 
         def _run_frontal(cas: Any) -> list[tuple[int, int, int, int]]:
             return [
-                (int(round(x * inv_s)), int(round(y * inv_s)), int(round((x + ww) * inv_s)), int(round((y + hh) * inv_s)))
+                (round(x * inv_s), round(y * inv_s), round((x + ww) * inv_s), round((y + hh) * inv_s))
                 for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
             ]
 
         def _run_profile_fwd(cas: Any) -> list[tuple[int, int, int, int]]:
             return [
-                (int(round(x * inv_s)), int(round(y * inv_s)), int(round((x + ww) * inv_s)), int(round((y + hh) * inv_s)))
+                (round(x * inv_s), round(y * inv_s), round((x + ww) * inv_s), round((y + hh) * inv_s))
                 for x, y, ww, hh in cas.detectMultiScale(gray, 1.1, 5, minSize=(40, 40))
             ]
 
@@ -395,10 +395,10 @@ def _detect_face_boxes_split(
             assert g_flip is not None
             return [
                 (
-                    int(round((im_w - (x + ww)) * inv_s)),
-                    int(round(y * inv_s)),
-                    int(round((im_w - x) * inv_s)),
-                    int(round((y + hh) * inv_s)),
+                    round((im_w - (x + ww)) * inv_s),
+                    round(y * inv_s),
+                    round((im_w - x) * inv_s),
+                    round((y + hh) * inv_s),
                 )
                 for x, y, ww, hh in cas.detectMultiScale(g_flip, 1.1, 5, minSize=(40, 40))
             ]
@@ -485,7 +485,7 @@ def _detect_face_boxes_enhanced(
 
     if include_tilted and det_full is not None and min(w, h) >= 96:
         sc = 720.0 / float(w) if w > 720 else 1.0
-        rw, rh = max(64, int(round(w * sc))), max(64, int(round(h * sc)))
+        rw, rh = max(64, round(w * sc)), max(64, round(h * sc))
         small = cv2.resize(bgr, (rw, rh), interpolation=cv2.INTER_LINEAR) if sc < 0.999 else bgr
         center = (rw * 0.5, rh * 0.5)
         inv_sc = 1.0 / sc
@@ -503,8 +503,8 @@ def _detect_face_boxes_enhanced(
                 _add_box((int(np.floor(orig[:, 0].min())), int(np.floor(orig[:, 1].min())), int(np.ceil(orig[:, 0].max())), int(np.ceil(orig[:, 1].max()))))
 
     if include_upper_tiles and det_full is not None and w >= 640 and h >= 360:
-        ty2 = int(round(h * 0.72))
-        tile_specs = ((0, 0, int(round(w * 0.58)), ty2), (int(round(w * 0.42)), 0, w, ty2))
+        ty2 = round(h * 0.72)
+        tile_specs = ((0, 0, round(w * 0.58), ty2), (round(w * 0.42), 0, w, ty2))
         for tx1, ty1, tx2, ty2_ in tile_specs:
             crop = bgr[ty1:ty2_, tx1:tx2]
             ch, cw = crop.shape[:2]
@@ -540,7 +540,7 @@ def _detect_head_boxes_grounding_dino(
             bb = item.get("bbox_xyxy") or item.get("bbox") or item.get("box")
             if not bb or len(bb) != 4:
                 continue
-            x1, y1, x2, y2 = int(round(bb[0])), int(round(bb[1])), int(round(bb[2])), int(round(bb[3]))
+            x1, y1, x2, y2 = round(bb[0]), round(bb[1]), round(bb[2]), round(bb[3])
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w, x2), min(h, y2)
             bw, bh = x2 - x1, y2 - y1
@@ -548,7 +548,7 @@ def _detect_head_boxes_grounding_dino(
             aspect = float(bw) / float(max(bh, 1))
             if score >= 0.55 and bw >= 12 and bh >= 12 and (bw * bh) / frame_area <= 0.10 and (0.50 <= aspect <= 1.80):
                 boxes.append((x1, y1, x2, y2))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return []
     return boxes
 
@@ -733,7 +733,7 @@ def _heal_surviving_hits(
         _pr_fps = float(probe_video_ffprobe(mp4_path).get("fps") or 0.0)
         if _pr_fps > 1.0:
             fps = _pr_fps
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     verify_det = _get_cached_face_detector(model_selection=1, min_detection_confidence=0.45)
@@ -749,7 +749,7 @@ def _heal_surviving_hits(
                 "-c", "copy", "-f", "segment", "-segment_time", "0.001",
                 "-reset_timestamps", "1", str(seg_dir / "seg_%05d.mp4"),
             ]
-            r_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
+            r_seg = subprocess.run(seg_cmd, capture_output=True, text=True, check=False)
             if r_seg.returncode != 0:
                 raise RuntimeError(f"ffmpeg GOP segment split failed: {r_seg.stderr[-400:]}")
             seg_files = sorted(seg_dir.glob("seg_*.mp4"))
@@ -855,6 +855,7 @@ def _heal_surviving_hits(
                 ],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             if r_cat.returncode != 0 or not combined_h264.exists() or combined_h264.stat().st_size == 0:
                 with combined_h264.open("wb") as out_bs:
@@ -867,6 +868,7 @@ def _heal_surviving_hits(
                             ],
                             capture_output=True,
                             text=True,
+                            check=False,
                         )
                         if r_bs.returncode != 0:
                             raise RuntimeError(f"ffmpeg Annex-B extract failed on {sf.name}: {r_bs.stderr[-400:]}")
@@ -882,6 +884,7 @@ def _heal_surviving_hits(
                 ],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             if r_mux.returncode != 0:
                 healed_mp4.unlink(missing_ok=True)
@@ -925,7 +928,7 @@ def export_sanitized_mp4(
         _pr_fps = float(probe_video_ffprobe(src_video).get("fps") or 0.0)
         if _pr_fps > 1.0:
             src_fps = _pr_fps
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     do_resample = (
         target_fps is not None
@@ -959,7 +962,7 @@ def export_sanitized_mp4(
                 device="cuda",
                 mixed_precision="fp16",
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             head_dino = None
     gpu_head_detections_redacted = 0
     ocr_engine = _load_optional_ppocr_detector() if cfg.enable_ocr_blur else None

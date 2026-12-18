@@ -555,7 +555,7 @@ class MultiGPUBatchOrchestrator:
                     valid_paths.extend(parts)
                 else:
                     valid_paths.append(vp)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 if self.preflight_media:
                     preflight_rejected[vp.stem] = {"status": "FAILED_DLQ", "file": vp.name, "error": f"preflight_invalid_media:{exc}"}
                 else:
@@ -565,6 +565,7 @@ class MultiGPUBatchOrchestrator:
         stage_major_prewarm_s = 0.0
         if self.stage_major and ordered:
             from concurrent.futures import ThreadPoolExecutor
+
             from src.egoannotate.video_io import compute_file_sha256
 
             t_pw = time.perf_counter()

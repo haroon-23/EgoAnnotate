@@ -176,6 +176,7 @@ def test_stabilize_hand_chirality_prevents_dropout_and_midclip_swaps() -> None:
 
 def test_s0_moge2_blocked_and_a2_world_frame_invariance() -> None:
     from scipy.spatial.transform import Rotation
+
     from src.egoannotate.geometry_world import register_hand_and_objects_to_world
     from src.egoannotate.perception_hands_egohand import _hand_state_from_cam3d
     from src.egoannotate.schemas import CameraWorldPose

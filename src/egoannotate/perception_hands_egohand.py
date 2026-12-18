@@ -6,7 +6,7 @@ import importlib.util
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -16,8 +16,6 @@ from src.egoannotate.perception_hands import (
     MediaPipeHandTracker,
     OneEuroArrayFilter,
     compute_finger_curls_5d,
-    compute_hand_rotation_cam,
-    rotation_to_quat_and_rot6d,
 )
 from src.egoannotate.registry import register_backend
 from src.egoannotate.schemas import CameraIntrinsicsModel, HandState
@@ -95,7 +93,7 @@ def has_egohand_soma_backend() -> bool:
         import torch
 
         return bool(torch.cuda.is_available())
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -192,7 +190,7 @@ def compute_3d_hand_mesh_contact_distance_m(
     return {
         "min_distance_m": round(min_d, 4),
         "contact_prob": round(contact_prob, 4),
-        "surface_points": int(len(xs)),
+        "surface_points": len(xs),
     }
 
 
@@ -227,11 +225,12 @@ def _hand_state_from_cam3d(
     # World-frame pose/orientation MUST be populated via register_hand_and_objects_to_world(cam_pose, hand, ...)
     # Never write camera-frame rotation directly into *_world fields (prevents head-rotation leakage).
     curls = compute_finger_curls_5d(pts)
-    pinch_m = float(max(0.0, np.linalg.norm(pts[4] - pts[8])))
+    pinch_m = max(0.0, float(np.linalg.norm(pts[4] - pts[8])))
     conf_c = round(float(np.clip(conf, 0.0, 1.0)), 4)
 
+    hand_side: Literal["left", "right"] = "left" if handedness == "left" else "right"
     return HandState(
-        handedness=handedness,
+        handedness=hand_side,
         detected=True,
         confidence=conf_c,
         visibility=conf_c,
@@ -295,7 +294,7 @@ class EgoHandSOMAHandTracker:
 
                 self._live_model = _egopost
                 self.backend_used = "egohand_soma_apache"
-            except Exception:
+            except Exception:  # noqa: BLE001
                 self._init_fallback(assumed_palm_width_m)
         else:
             self._init_fallback(assumed_palm_width_m)
@@ -335,9 +334,9 @@ class EgoHandSOMAHandTracker:
                     out[side] = _hand_state_from_cam3d(side, pts21, self.intrinsics, conf, smoother, ts_s, proj_intrinsics=self._sidecar_proj_intrinsics)
                 else:
                     self.qc_stats["failed"] += 1
-                    out[side] = HandState(handedness=side, detected=False)
+                    out[side] = HandState(handedness="left" if side == "left" else "right", detected=False)
             else:
-                out[side] = HandState(handedness=side, detected=False)
+                out[side] = HandState(handedness="left" if side == "left" else "right", detected=False)
         return out["left"], out["right"]
 
     def process_frame(self, bgr: np.ndarray, ts_s: float) -> tuple[HandState, HandState]:

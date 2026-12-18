@@ -1,19 +1,38 @@
 """Block A verification: universal media ingest, dynamic-masked VO, 3-frame ego-gravity, clean-IP ViPE & zero-bias perception."""
 from __future__ import annotations
-import json, subprocess, sys
+
+import json
+import subprocess
+import sys
 from pathlib import Path
-import cv2, numpy as np, pytest
+
+import cv2
+import numpy as np
+import pytest
+
 from src.egoannotate.config import load_config
 from src.egoannotate.geometry_world import (
-    MonocularWorldVO, build_dynamic_hand_mask, compute_ego_gravity_frame_pose, estimate_worksurface_plane_z,
+    MonocularWorldVO,
+    build_dynamic_hand_mask,
+    compute_ego_gravity_frame_pose,
+    estimate_worksurface_plane_z,
 )
 from src.egoannotate.mask_propagation import compute_velocity_coherent_contacts, select_adaptive_event_keyframes
 from src.egoannotate.registry import CommercialLicenseError
-from src.egoannotate.schemas import CameraIntrinsicsModel, CameraWorldPose, FrameAnnotation, HandState, ManipulatedObjectState
+from src.egoannotate.schemas import (
+    CameraIntrinsicsModel,
+    FrameAnnotation,
+    HandState,
+    ManipulatedObjectState,
+)
 from src.egoannotate.slam_gpu import assert_vipe_commercial_clean, load_vipe_pose_sidecar
 from src.egoannotate.video_io import (
-    normalize_frame_orientation_and_sdr, probe_gpu_video_decoders, probe_packet_pts_jitter,
-    probe_video_ffprobe, split_long_video_lossless, undistort_frame_universal,
+    normalize_frame_orientation_and_sdr,
+    probe_gpu_video_decoders,
+    probe_packet_pts_jitter,
+    probe_video_ffprobe,
+    split_long_video_lossless,
+    undistort_frame_universal,
 )
 
 

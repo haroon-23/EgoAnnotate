@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from src.egoannotate.batch_orchestrator import (
+    _RECOVERABLE_WORKER_ERRORS,
     BatchStateLedger,
     DeadLetterQueue,
-    _RECOVERABLE_WORKER_ERRORS,
     MultiGPUBatchOrchestrator,
     assign_unique_episode_ids,
     compute_video_manifest_id,

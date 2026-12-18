@@ -1,8 +1,14 @@
 """Phase 7 Enterprise 9.8/10 certification: strict no-fallback, multi-camera E2E, ego-gravity Parquet, Hungarian N-object, cloud I/O & blind HTML."""
 from __future__ import annotations
-import json, subprocess, sys
+
+import json
+import subprocess
 from pathlib import Path
-import numpy as np, pyarrow.parquet as pq, pytest
+
+import numpy as np
+import pyarrow.parquet as pq
+import pytest
+
 from src.egoannotate.audit_bundle import generate_audit_bundle
 from src.egoannotate.batch_orchestrator import MultiGPUBatchOrchestrator
 from src.egoannotate.cli import _discover_videos, build_parser
@@ -198,9 +204,10 @@ def test_p7_stage2b_mocked_cuda_strict_no_fallback_e2e(tmp_path: Path, monkeypat
     Qwen3-VL -> Grounding DINO -> Hungarian 3-object tracking -> SAM 2.1 + dense optical flow ->
     MoGe-2 + 30 Hz interpolated 3D world lifting -> zero degradations -> full G06/G14-G20 audit."""
     import torch
-    import src.egoannotate.pipeline_v3 as pl_mod
+
     import src.egoannotate.gpu_backends as gb_mod
     import src.egoannotate.gpu_backends_v4 as gb4_mod
+    import src.egoannotate.pipeline_v3 as pl_mod
 
     class _FakeQwen:
         def __init__(self, **kw): pass
@@ -347,12 +354,13 @@ def test_p7_strict_runtime_fallbacks_moge_normals_and_smoke_train(tmp_path: Path
     3) CLI `batch-gpu --strict-no-fallback` exits non-zero on degradation.
     4) `audit-bundle --commercial-strict --smoke-train` passes on BOTH an episode and a sharded dataset."""
     import torch
+
+    import src.egoannotate.gpu_backends as gb_mod
+    import src.egoannotate.gpu_backends_v4 as gb4_mod
+    import src.egoannotate.pipeline_v3 as pl_mod
     from src.egoannotate.cli import main as cli_main
     from src.egoannotate.gpu_backends_v4 import MoGe2MetricDepthGPU
     from src.egoannotate.lerobot_sharding import pack_sharded_lerobot_v3
-    import src.egoannotate.pipeline_v3 as pl_mod
-    import src.egoannotate.gpu_backends as gb_mod
-    import src.egoannotate.gpu_backends_v4 as gb4_mod
 
     # 1. Analytic tilted-plane normal check on 1080p frame downscaled to 768x432
     class _TiltedMoGeModel:

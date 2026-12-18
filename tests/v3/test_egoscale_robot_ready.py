@@ -87,7 +87,9 @@ def test_vendored_franka_urdf_exists_and_is_portable() -> None:
 def test_privacy_handles_odd_dimensions_and_vfr_expected_frames(tmp_path: Path) -> None:
     """Universal video guard: odd-dimension VFR clips encode cleanly with exact expected_frames packet parity."""
     import subprocess
+
     import cv2
+
     from src.egoannotate.config import PrivacyConfig
     from src.egoannotate.privacy_v3 import export_sanitized_mp4
 

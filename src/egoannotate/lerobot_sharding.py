@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
 import subprocess
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -635,7 +635,7 @@ def pack_sharded_lerobot_v3(
             "target_resolution_wh": (
                 [int(canonical_wh[0]), int(canonical_wh[1])]
                 if canonical_wh is not None
-                else ([[int(rw), int(rh)] for rw, rh in sorted(_res_set)][0] if _res_set else None)
+                else (next([int(rw), int(rh)] for rw, rh in sorted(_res_set)) if _res_set else None)
             ),
             "cropped": False,
             "distorted": False,

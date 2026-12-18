@@ -18,7 +18,6 @@ from src.egoannotate.exporters_v3 import export_all_formats
 from src.egoannotate.gate_artifacts import (
     DEFAULT_GATE_ROBOTS,
     _apply_chirality_swap_guard,
-    _normalize_segments_for_gates,
     compute_code_tree_sha256,
     finalize_gate_reports_and_deliverables,
     load_and_validate_consent,
@@ -269,37 +268,37 @@ def test_signal_mujoco_dynamic_replay_tracking_and_collisions(built_gate_episode
 
 def test_signal_cross_report_parity_gate_g14(built_gate_episode: tuple[Path, Path]) -> None:
     out_dir, _ = built_gate_episode
-    res = subprocess.run([sys.executable, "gates/g14_cross_report_parity.py", str(out_dir)], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "gates/g14_cross_report_parity.py", str(out_dir)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_signal_semantic_video_distinctness_gate_g15(built_gate_episode: tuple[Path, Path]) -> None:
     out_dir, _ = built_gate_episode
-    res = subprocess.run([sys.executable, "gates/g15_semantic_video_distinctness.py", str(out_dir)], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "gates/g15_semantic_video_distinctness.py", str(out_dir)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_signal_metadata_flag_parity_gate_g17(built_gate_episode: tuple[Path, Path]) -> None:
     out_dir, _ = built_gate_episode
-    res = subprocess.run([sys.executable, "gates/g17_metadata_flag_parity.py", str(out_dir)], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "gates/g17_metadata_flag_parity.py", str(out_dir)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_signal_stale_artifact_chain_gate_g19(built_gate_episode: tuple[Path, Path]) -> None:
     out_dir, _ = built_gate_episode
-    res = subprocess.run([sys.executable, "gates/g19_stale_artifact_chain.py", str(out_dir), "--repo", "."], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "gates/g19_stale_artifact_chain.py", str(out_dir), "--repo", "."], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_signal_four_robot_independent_fk_gate_g20(built_gate_episode: tuple[Path, Path]) -> None:
     out_dir, _ = built_gate_episode
-    res = subprocess.run([sys.executable, "gates/g20_four_robot_independent.py", str(out_dir), "--repo", "."], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "gates/g20_four_robot_independent.py", str(out_dir), "--repo", "."], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_signal_integration_invariants_gate_g13(built_gate_episode: tuple[Path, Path]) -> None:
     out_dir, vid = built_gate_episode
-    res = subprocess.run([sys.executable, "gates/g13_integration_invariants.py", str(out_dir), str(vid)], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "gates/g13_integration_invariants.py", str(out_dir), str(vid)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
 
 

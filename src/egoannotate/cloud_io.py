@@ -1,9 +1,15 @@
 """Cloud-native streaming delivery & SHA-256 manifests for S3, R2, GCS, and file:// URIs."""
 from __future__ import annotations
-import hashlib, json, os, shutil, subprocess
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -113,8 +119,8 @@ def download_cloud_uri_to_local(source_uri: str, local_dir: Path) -> dict[str, A
                     key = str(obj["Key"])
                     if key.endswith("/"):
                         continue
-                    rel = key[len(prefix):].lstrip("/") if prefix and key.startswith(prefix) else Path(key).name
-                    tgt = dst_root / (rel or Path(key).name)
+                    rel_s3 = key[len(prefix):].lstrip("/") if prefix and key.startswith(prefix) else Path(key).name
+                    tgt = dst_root / (rel_s3 or Path(key).name)
                     tgt.parent.mkdir(parents=True, exist_ok=True)
                     cli.download_file(bucket, key, str(tgt))
                     downloaded.append(str(tgt))
@@ -134,8 +140,8 @@ def download_cloud_uri_to_local(source_uri: str, local_dir: Path) -> dict[str, A
         for blob in bkt.list_blobs(prefix=prefix):
             if blob.name.endswith("/"):
                 continue
-            rel = blob.name[len(prefix):].lstrip("/") if prefix and blob.name.startswith(prefix) else Path(blob.name).name
-            tgt = dst_root / (rel or Path(blob.name).name)
+            rel_gcs = blob.name[len(prefix):].lstrip("/") if prefix and blob.name.startswith(prefix) else Path(blob.name).name
+            tgt = dst_root / (rel_gcs or Path(blob.name).name)
             tgt.parent.mkdir(parents=True, exist_ok=True)
             blob.download_to_filename(str(tgt))
             downloaded.append(str(tgt))

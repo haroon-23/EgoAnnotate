@@ -8,13 +8,13 @@ import struct
 from pathlib import Path
 from typing import Any
 
+import cv2
 import h5py
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from src.egoannotate.config import PipelineConfig
-import cv2
 from src.egoannotate.gate_artifacts import ACTION_30_NAMES, STATE_30_NAMES
 from src.egoannotate.privacy_v3 import export_sanitized_mp4
 from src.egoannotate.registry import REGISTRY
@@ -32,6 +32,7 @@ _MCAP_MAGIC = b"\x89MCAP0\r\n"
 def _build_embodiment_agnostic_arrays(ir: EpisodeIR) -> dict[str, np.ndarray]:
     """Pack 30D world & ego_gravity states, 30D delta action, 16D/18D SE(3) chunks, 18D tactile, 7D cam pose & activity masks."""
     import math as _math
+
     from scipy.spatial.transform import Rotation as _Rot
 
     n = len(ir.frames)
@@ -429,7 +430,7 @@ def export_lerobot_v3(
         "robot_type": "embodiment_agnostic_human_ego",
         "coordinate_frame": "world_z_up_metric_meters",
         "depth_provenance": ir.scale_provenance.depth_provenance,
-        "timestamp_cadence": (
+        "timestamp_cadence": (  # noqa: PLC3002
             lambda _ts, _dt: {
                 "expected_dt_s": round(_dt, 6),
                 "max_jitter_s": round(float(np.max(np.abs(np.diff(_ts) - _dt))), 6) if len(_ts) >= 2 else 0.0,
@@ -693,9 +694,9 @@ def _read_compact_video_array(video_path: Path, n_frames: int, target_h: int = 1
     aspect = float(w) / max(float(h), 1.0)
     min_dim = max(16, int(target_h))
     dims = [
-        (cand, max(min_dim, int(round(cand * aspect))))
+        (cand, max(min_dim, round(cand * aspect)))
         if aspect >= 1.0
-        else (max(min_dim, int(round(cand / max(aspect, 1e-6)))), cand)
+        else (max(min_dim, round(cand / max(aspect, 1e-6))), cand)
         for cand in range(min_dim, 97)
     ]
 

@@ -58,7 +58,7 @@ def _load_rtmw_wholebody_locked(device: str) -> Any:
     if hasattr(ort, "preload_dlls"):
         try:
             ort.preload_dlls()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     if device == "cuda":

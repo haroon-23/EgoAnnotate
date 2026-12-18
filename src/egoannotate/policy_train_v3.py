@@ -13,7 +13,6 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 
-
 def _pt_col_to_np(col: pa.ChunkedArray | pa.Array, dtype: Any) -> np.ndarray:
     arr_pa = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
     n = len(arr_pa)

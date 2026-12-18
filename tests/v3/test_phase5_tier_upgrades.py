@@ -1,8 +1,13 @@
 """Phase 5 verification: GPU SLAM/PGO, dense 30 Hz mask propagation, 6-DoF IK, gold benchmark, cloud sync & Foxglove MCAP."""
 from __future__ import annotations
-import json, subprocess
+
+import json
+import subprocess
 from pathlib import Path
-import cv2, numpy as np
+
+import cv2
+import numpy as np
+
 from src.egoannotate.cli import build_parser
 from src.egoannotate.cloud_io import sync_directory_to_cloud
 from src.egoannotate.config import load_config
@@ -14,8 +19,15 @@ from src.egoannotate.pipeline_v3 import EgoAnnotateV3Pipeline
 from src.egoannotate.quality import score_episode_quality
 from src.egoannotate.retargeting_v3 import load_kinematic_chains
 from src.egoannotate.schemas import (
-    CameraIntrinsicsModel, CameraWorldPose, EpisodeIR, FrameAnnotation, HandState,
-    HierarchicalLanguage, ManipulatedObjectState, ScaleProvenance, VideoMetadata,
+    CameraIntrinsicsModel,
+    CameraWorldPose,
+    EpisodeIR,
+    FrameAnnotation,
+    HandState,
+    HierarchicalLanguage,
+    ManipulatedObjectState,
+    ScaleProvenance,
+    VideoMetadata,
 )
 from src.egoannotate.slam_gpu import LoopClosureEdge, optimize_pose_graph_bundle_adjustment
 

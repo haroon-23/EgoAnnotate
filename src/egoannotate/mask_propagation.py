@@ -17,7 +17,7 @@ def has_sam2_video_predictor() -> bool:
     try:
         if importlib.util.find_spec("sam2") is None or importlib.util.find_spec("sam2.build_sam") is None:
             return False
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
     try:
         import torch
@@ -83,11 +83,12 @@ def _warp_polygon_lk(
         return poly_norm
     h, w = prev_gray.shape[:2]
     pts_px = np.asarray([[p[0] * w, p[1] * h] for p in poly_norm], dtype=np.float32).reshape(-1, 1, 2)
+    next_pts_init: Any = None
     nxt, st, _ = cv2.calcOpticalFlowPyrLK(
         prev_gray,
         curr_gray,
         pts_px,
-        None,
+        next_pts_init,
         winSize=(15, 15),
         maxLevel=2,
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
@@ -137,7 +138,7 @@ def propagate_masks_dense_30hz(
         return {"propagation_mode": "none", "frames_propagated": 0, "coverage_ratio": 0.0}
 
     sorted_kfs = sorted(kf_mask_info.keys())
-    frames_by_idx = {fr.frame_idx: fr for fr in frames}
+    _frames_by_idx = {fr.frame_idx: fr for fr in frames}
     propagated_count = 0
     mode = "temporal_polygon_interp"
 
@@ -187,7 +188,7 @@ def propagate_masks_dense_30hz(
                 cap.release()
 
     # Backfill leading frames before the first keyframe (or if video unavailable) via nearest keyframe within gap
-    first_kf = sorted_kfs[0]
+    _first_kf = sorted_kfs[0]
     for fr in frames:
         if not fr.objects or fr.objects[0].mask_polygon_norm:
             continue
@@ -331,7 +332,7 @@ def associate_objects_hungarian_iou(
             assigned.append(rec)
         # Keep only the most recently matched tracks bounded to prevent stale drift
         if len(active_tracks) > max_tracks * 4:
-            keep = set(r["track_id"] for r in assigned)
+            keep = {r["track_id"] for r in assigned}
             for old_id in list(active_tracks.keys()):
                 if old_id not in keep and len(active_tracks) > max_tracks * 2:
                     active_tracks.pop(old_id, None)

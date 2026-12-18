@@ -1,11 +1,13 @@
 """1-command customer URDF onboarding: XML inertia/collision audit, YAML synthesis & 240 Hz PyBullet certification."""
 from __future__ import annotations
-import json
+
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 import yaml
+
 from src.egoannotate.ik_batched import compute_chain_reach_bounds, solve_arm_trajectory_ik_batched
 from src.egoannotate.replay_controller import validate_trajectory_physics_replay
 from src.egoannotate.retargeting_v3 import load_kinematic_chains
@@ -59,7 +61,7 @@ def onboard_custom_urdf(
     q_blocks: list[np.ndarray] = []
     joint_names: list[str] = []
     for side, ee_link, ch in selected_chains:
-        anchor, min_r, max_r = compute_chain_reach_bounds(ch)
+        anchor, _min_r, max_r = compute_chain_reach_bounds(ch)
         center = anchor + np.array([0.45 * max_r, 0.0, max(0.20, 0.25 * max_r)], dtype=np.float32)
         arms_spec.append({
             "side": side,

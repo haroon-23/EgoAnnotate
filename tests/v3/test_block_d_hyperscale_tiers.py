@@ -1,7 +1,10 @@
 """Block D verification: storage tiers (minimal/standard/full), stage-major preflight/telemetry & container hygiene."""
 from __future__ import annotations
-import json, subprocess
+
+import json
+import subprocess
 from pathlib import Path
+
 from src.egoannotate.batch_orchestrator import MultiGPUBatchOrchestrator
 from src.egoannotate.cli import build_parser
 from src.egoannotate.config import apply_export_tier, load_config

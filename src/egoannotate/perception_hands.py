@@ -242,9 +242,7 @@ class MediaPipeHandTracker:
                     if prev_same is not None
                     else 999.0
                 )
-                if dist_other < 0.10 and (dist_other + 0.08 < dist_same):
-                    label = other
-                elif prev_same is None and dist_other < 0.14 and c["score"] < 0.85:
+                if dist_other < 0.10 and (dist_other + 0.08 < dist_same) or prev_same is None and dist_other < 0.14 and c["score"] < 0.85:
                     label = other
             return {label: c}
 
