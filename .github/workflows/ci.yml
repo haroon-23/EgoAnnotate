@@ -28,7 +28,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu "torch<2.11.0,>=2.2.1" "torchvision<0.26.0,>=0.21.0"
-          pip install -e ".[dev]" "datasets>=4.0.0,<5.0.0" "huggingface-hub>=0.28.1,<0.36.0" "av>=12.0.0,<16.0.0" "jsonlines>=4.0.0,<5.0.0" "tqdm>=4.66.0"
+          pip install -e ".[dev]" "datasets>=4.0.0,<5.0.0" "huggingface-hub>=0.28.1,<0.36.0" "av>=12.0.0,<16.0.0" "jsonlines>=4.0.0,<5.0.0" "tqdm>=4.66.0" "accelerate>=1.10.0,<2.0.0" "einops>=0.8.0,<0.9.0" "draccus==0.10.0" "termcolor>=2.4.0,<4.0.0" "packaging>=24.2,<26.0" "safetensors>=0.4.3" "transformers>=4.47.0,<5.0.0"
           pip install --no-deps "lerobot==0.4.4"
           python -c "import torch, torchvision, datasets, av; from lerobot.datasets.lerobot_dataset import LeRobotDataset; print('OK:', torch.__version__, torchvision.__version__, datasets.__version__, av.__version__)"
       - name: Ruff lint
