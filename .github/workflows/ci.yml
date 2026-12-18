@@ -27,8 +27,8 @@ jobs:
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install -e ".[dev]"
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch<2.11.0,>=2.2.1" "torchvision<0.26.0,>=0.21.0"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[dev]" "lerobot==0.4.4"
       - name: Ruff lint
         run: ruff check --target-version py310 src/egoannotate scripts/download_models.py tests/test_no_fakes.py tests/v3 tests/test_v5_sota_upgrades.py tests/test_v5_v2a_harness.py
       - name: Mypy static type check
