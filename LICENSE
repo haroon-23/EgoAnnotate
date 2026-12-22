@@ -22,6 +22,6 @@ SOFTWARE.
 
 ---
 Third-Party Bundled URDF Asset Licenses:
-- data/urdfs/panda.urdf (Franka Emika Panda): Apache-2.0 License
-- data/urdfs/embodiments/g1*.urdf, h1*.urdf (Unitree Robotics): BSD-3-Clause License
-- data/urdfs/embodiments/allegro*.urdf (Wonik Robotics Allegro Hand): BSD-2-Clause License
+- urdfs/franka_panda_pybullet.urdf & configs/embodiments_v3/urdfs/franka_panda_7dof.urdf (Franka Emika Panda): Apache-2.0 License
+- configs/embodiments_v3/urdfs/unitree_g1_dual_7dof.urdf, unitree_h1_dual_7dof.urdf (Unitree Robotics): BSD-3-Clause License
+- urdfs/allegro_hand_right.urdf & configs/embodiments_v3/urdfs/allegro_hand_right_16dof.urdf (Wonik Robotics Allegro Hand): BSD-2-Clause License

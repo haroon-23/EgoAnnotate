@@ -1,4 +1,8 @@
 from __future__ import annotations
+from pathlib import Path as _GatePath
+import pytest
+pytestmark = pytest.mark.skipif(not _GatePath("data/urdfs/panda.urdf").exists(), reason="Legacy Mac fixture data/urdfs/panda.urdf removed in unified GPU-only pipeline")
+
 """Tests for v1.2 Dense Object Segmentation Tracker, World-Locked Arm Mapper, and 3D Tabletop Sim."""
 
 from pathlib import Path

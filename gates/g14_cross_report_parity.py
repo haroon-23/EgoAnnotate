@@ -42,7 +42,7 @@ def dig(d, path):
 
 
 def close(a, b, tol_kind):
-    if isinstance(a, bool) or isinstance(b, bool) or isinstance(a, str) or isinstance(b, str) or a is None or b is None:
+    if isinstance(a, (bool, str, list, dict)) or isinstance(b, (bool, str, list, dict)) or a is None or b is None:
         return a == b
     t = TOL[tol_kind]; d = abs(float(a) - float(b))
     if tol_kind in ("mm", "deg"): return d <= max(t, TOL["rel"] * max(abs(float(a)), abs(float(b))))

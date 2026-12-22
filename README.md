@@ -1,37 +1,70 @@
-# EgoAnnotate v3 — Commercial Egocentric Video-to-VLA Pipeline
+# EgoAnnotate
 
-EgoAnnotate v3 transforms raw, full-length egocentric videos into embodiment-agnostic, privacy-redacted, robot-ready training datasets for Vision-Language-Action (VLA) models and multi-robot manipulation policies—with **zero paid APIs**, **100% commercially permissible default licenses**, and **air-gapped on-premise / Kaggle GPU support**.
+Commercial egocentric video processing pipeline for converting first-person manipulation videos into LeRobot v3.0 datasets, multi-embodiment retargeted trajectories, and auditable QA bundles.
 
-## Key Capabilities
-- **100% Commercial License Firewall:** All default models and dependencies use Apache-2.0, MIT, BSD, or zlib (`LICENSES.md`, `THIRD_PARTY_NOTICES.md`). Paid cloud APIs and non-commercial weights (`MANO`/`HaMeR`, `UniDepth`, `Depth-Anything-V2-Base/Large/Giant`, `MASt3R`, `VGGT`) are programmatically blocked by default.
-- **Full-Length Streaming Processing:** Bounded-RAM chunked streaming across complete videos (`0..N-1` frames, zero truncation), verified on a complete `180.0s` (`5400`-frame) real egocentric clip.
-- **Perception & 6-DoF World Geometry:** MediaPipe Hands + Upper-Body Pose, manipulated-object tracking (`opencv_motion_roi` on CPU; `Grounding DINO` + `SAM 2.1` on CUDA GPU), and 6-DoF monocular VO with pure-rotation homography fallback + ORB loop-closure (`DPVO`/`DROID-SLAM` + `Depth-Anything-V2-Small` on GPU).
-- **Behavior, Tactile & Grounded Semantics:** 11-verb atomic action segmentation, Feix GRASP taxonomy, bimanual coordination, honest RGB tactile proxies (`source="derived_rgb_proxy"`) + CSV/HDF5 hardware tactile ingestion (`source="hardware_sensor"`), and local open-source VLM semantics (`SmolVLM2-2.2B` / `Qwen2.5-VL-7B`, Apache-2.0).
-- **Config-Only Multi-Embodiment Retargeting:** Onboard any robot strictly via YAML + URDF/MJCF with zero code changes (`franka_panda`, `dual_arm_franka`, `unitree_g1_upper`, `unitree_h1_upper`, `allegro_hand_right`, `teleop_glove`).
-- **Multi-Format Exports & Privacy Gate:** Exports **LeRobot v3** (strict `float32` Parquet + `ffprobe`-synced MP4 + GR00T `modality.json`), **RLDS/OXE**, **Canonical gzip HDF5**, and **Parquet + Pydantic JSON IR**, with automated face-blur (`0` unblurred faces verified) and `-an` audio stripping.
-- **Production Operations:** `egoannotate` CLI, Python API, crash-safe deduplicating SQLite batch queue, FastAPI REST worker, offline `qa_report.html`, offline rotatable `viewer_3d.html`, full-video `qa_overlay.mp4`, and CPU/CUDA Dockerfiles.
+## Scope & Bounded Claims
 
-## Verified Full-Video Benchmark (180s / 5400 Frames, CPU Profile)
-- **VO Tracking:** `5400/5400` (`100.0%`), `4` ORB loop closures, `10.57m` camera path
-- **Quality & Privacy:** `0.950 (PASS)` readiness score, `0` unblurred faces, `0` audio streams
-- **7-DoF Retargeting Feasibility:** Franka `0.973` (`6.36 mm` FK), Dual Franka `0.973` (`6.52 mm`), Unitree G1 `0.928` (`7.14 mm`), Allegro `0.866`, Teleop Glove `0.889`
-- **Policy Training Smoke (`LeRobot v3`):** `5392` action-chunk samples, PyTorch loss `0.2602 -> 0.2549`
+- **Commercial IP default:** Default profiles use Apache-2.0 / MIT / BSD components and block non-commercial weights (including MoGe-2, Unik3D, Depth Anything V2 Large, and MANO) via a runtime license firewall (`CommercialLicenseError`). See `docs/STATUS.md` regarding `depth-anything-3` transitive GPL-3.0 dependencies (`evo`, `plyfile`) before any on-prem distribution.
+- **Depth & scale honesty:** Monocular depth (`depth-anything/DA3METRIC-LARGE`, Apache-2.0) outputs canonical depth scaled by `focal_px_at_processing_resolution / 300`. Outputs carry `is_metric=False` unless pinhole/wide-FOV calibrated camera intrinsics (`source == "calibrated_yaml"`) are provided. **Physical metric accuracy is UNVERIFIED until `tests/gpu/test_da3_metric_real.py` passes within `<= 10%` on tape-measured targets.**
+- **Embodiment coverage:** Kinematic retargeting and independent forward-kinematics verification (`G20`) are implemented for the bundled URDF/YAML embodiments (`franka_panda`, `dual_arm_franka`, `unitree_g1_upper`, `unitree_h1_upper`, `allegro_hand_right`, `teleop_glove`) plus custom URDFs onboarded via `egoannotate onboard-urdf`. Retargeting is kinematic with workspace clamping and PyBullet replay verification; it does not claim zero-shot physical deployment on arbitrary robots.
+- **Privacy posture:** Video redaction produces **pseudonymized** training clips (`redacted_pseudonymised_not_anonymous`) with dual-detector face verification (`G16`). It does not claim legal anonymization under GDPR/CCPA.
+- **Audit tiers:** Automated pipeline runs earn at most **`BRONZE_AUTOMATED_ONLY`**. **`GOLD_CALIBRATED`** requires blind human-labeled ground truth passing `G05` and `G18` (currently `UNVERIFIED_REQUIRES_HUMAN_GOLD`).
+- **Downstream V2A harness:** `egoannotate v2a-benchmark` (`local_v2a_chunk`, `trainability_smoke_policy_not_production_vla`) verifies LeRobot v3 DataLoader compatibility and tests whether a small video-to-action chunk policy beats zero and persistence baselines on exported data. It is a dataset sanity check, not a claim of downstream physical robot performance.
+
+## Architecture (v5 Commercial Stack)
+
+| Stage | Shippable Default (`gpu_t4_strict_clean`) | Diagnostic Profile (`gpu_v5_sota`, 24 GB+ bf16) | License Posture |
+|---|---|---|---|
+| Video ingest & orientation | FFmpeg / PyAV / OpenCV | FFmpeg / PyAV / OpenCV | LGPL/BSD/Apache |
+| Camera pose / VO | `opencv_essential_vo` | `vipe_apache` (falls back to `opencv_essential_vo_pgo` without sidecar) | Apache-2.0 / BSD |
+| Hand tracking | `mediapipe_hands` (`0.10.21`) | `egohand_soma_apache` (falls back to `mediapipe_hands_fallback` without sidecar) | Apache-2.0 |
+| Depth | `da3_metric_large_apache` (fails loudly if absent) | `da3_metric_large_apache` (fails loudly if absent) | Apache-2.0 weights & code (install `--no-deps`; strip `evo`/`plyfile` before on-prem) |
+| Detection & segmentation | `grounding_dino_apache` + `sam21_apache` | `grounding_dino_apache` + `sam21_apache` | Apache-2.0 |
+| Semantic captioning | `qwen3_vl_local` (`Qwen/Qwen3-VL-4B-Instruct`) | `qwen3_vl_local` (`Qwen/Qwen3-VL-4B-Instruct`) | Apache-2.0 |
+| Export & validation | LeRobot v3.0, RLDS, HDF5, Parquet/JSON, GR00T bridge, FK replay, QA artifacts, automated gates | LeRobot v3.0 only (QA export skipped via profile guard as of `1995ab6`) | Apache-2.0 / MIT |
+
+## Measured GPU Benchmark (S2)
+
+Measured on Kaggle (`v5-finalize` Version 2), commit `59427f9`, `1x NVIDIA Tesla T4` (16 GB VRAM, `torch 2.10.0+cu128`, `EGOANNOTATE_MODEL_CACHE=0`, `EGOANNOTATE_BATCH_SCALE=0.25`, real `evo` uninstalled and stubbed) across `2` real consented egocentric clips (`clip0`: `24.3s`, `clip1`: `180.03s`, total `3.41` video-minutes; total notebook runtime `7184.2s`):
+
+| Profile | GPU-hours / Video-hour | Wall-time / Video-time | Peak VRAM (GB) | Fallbacks (`warn`/`error`) | `audit-bundle --commercial-strict` | `v2a-benchmark` (`local_v2a_chunk`) |
+|---|---:|---:|---:|---:|---|---|
+| `gpu_t4_strict_clean` | `16.94` (incl. model load & QA export; `57.68` wall-min / `3.41` video-min) | `16.94x` (`clip0`: `13.41x`, `clip1`: `17.41x`) | Full-run `UNVERIFIED` (preflight DA3 peak `1.34 GB`) | `0` | **PASS** (`rc=0` on `clip0`, `clip1`, and sharded 2-ep; `hard_failures=[]`) | **Sharded 2-ep (`held_out_episode`): PASS** (`+4.27%` vs best baseline); `clip1` (`180.03s`): **PASS** (`+7.17%`); `clip0` (`24.3s` solo chronological): FAIL (`-6.08%`, clean short-clip artifact) |
+| `gpu_v5_sota` (T4 FP16 override, diagnostic) | `FAIL` on `59427f9` (`13.07x` wall/video prior to QA crash) | `FAIL` on `59427f9` (`clip0`: `9.28x`, `clip1`: `13.58x`, both `rc=1`) | Full-run `UNVERIFIED` (preflight DA3 peak `1.34 GB`) | `2 / clip` (`hand_pose` -> `mediapipe_hands_fallback`; `vo_slam` -> `opencv_essential_vo_pgo`) | **NOT RUN** on `59427f9` (crashed at `api.py:66 export_qa_artifacts`; guard fixed in `1995ab6`, rerun pending) | **NOT RUN** on `59427f9` (blocked by `rc=1` crash; rerun pending) |
+
+## Installation
+
+### CPU / Development (CI & Audits)
+```bash
+pip install -e ".[dev]"
+```
+
+### GPU Runtime
+Install CUDA-matched PyTorch and Torchvision first, then EgoAnnotate GPU dependencies. Install `lerobot==0.4.4` and `depth-anything-3` with `--no-deps` so `pip` does not backtrack or pull GPL-3.0 `evo`.
+```bash
+pip install -e ".[gpu]"
+pip install --no-deps "lerobot==0.4.4" \
+  "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
+```
 
 ## Quickstart
 
-    pip install -e .
-    egoannotate audit-licenses
-    egoannotate run /path/to/video.mp4 --out ./runs/ep01 --profile auto
-    egoannotate train-smoke ./runs/ep01/lerobot_v3
+```bash
+# 1. Check local environment, URDFs, and commercial license firewall
+egoannotate doctor
 
-## Batch Queue & REST Worker
+# 2. Run a single clip (shippable T4 16GB stack)
+egoannotate run /path/to/clip.mp4 --out ./out/ep_001 --episode-id ep_001 --profile gpu_t4_strict_clean
 
-    egoannotate batch ./incoming_videos --out ./processed --db ./jobs.db --profile auto --workers 2
-    egoannotate worker --db ./jobs.db --host 0.0.0.0 --port 8080
+# 3. Audit deliverables (strict commercial IP + automated gate suite)
+egoannotate audit-bundle ./out/ep_001 --commercial-strict
+
+# 4. Run dataset-only V2A loadability & persistence-baseline check
+egoannotate v2a-benchmark ./out/ep_001/lerobot_v3 --out ./out/ep_001_v2a
+```
 
 ## Documentation
-- `AUDIT.md` — 15-category skeptical commercial readiness audit
-- `docs/VALIDATION.md` — Full-video and edge-case validation matrix
-- `docs/KAGGLE_GPU_RUNBOOK.md` — Step-by-step Kaggle GPU `gpu_prod` certification guide
-- `docs/DEPLOYMENT.md` — Docker CPU/CUDA and air-gapped deployment guide
-- `docs/COMMERCIAL_LICENSING.md` — Commercial distribution and license firewall details
+
+- `docs/STATUS.md` — Component readiness, live vs. sidecar boundaries, and open blockers.
+- `docs/VALIDATION.md` — Gate specification (`G01`–`G21`), CI status, S2 GPU measurements, and human gold calibration requirements.
+- `LICENSES.md` — 4-layer Bill of Materials (code, weights, runtime dependencies, quarantined non-commercial modules).

@@ -54,11 +54,12 @@ class OpenCVManipulatedObjectTracker:
         gray: np.ndarray,
         hand: HandState,
         side: str,
+        scale: float = 1.0,
     ) -> tuple[list[float], float, float, np.ndarray] | None:
         if not hand.detected or len(hand.landmarks_2d_px) < 21:
             return None
-        h, w = bgr.shape[:2]
-        pts = np.asarray(hand.landmarks_2d_px, dtype=np.float64)
+        h, w = gray.shape[:2]
+        pts = np.asarray(hand.landmarks_2d_px, dtype=np.float64) * float(scale)
         # Focus ROI around fingertips (thumb 4, index 8, middle 12) where manipulated object sits
         tip_center = np.mean(pts[[4, 8, 12]], axis=0)
         hand_span = max(float(np.linalg.norm(pts[0] - pts[9])) * 1.4, 48.0)
@@ -89,11 +90,12 @@ class OpenCVManipulatedObjectTracker:
         fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        min_area = max(45.0, 180.0 * float(scale) * float(scale))
         best_cnt = None
         best_area = 0.0
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
-            if area < 180.0:
+            if area < min_area:
                 continue
             if area > best_area:
                 best_area = area
@@ -103,7 +105,13 @@ class OpenCVManipulatedObjectTracker:
             return None
 
         bx, by, bw, bh = cv2.boundingRect(best_cnt)
-        bbox = [float(x0 + bx), float(y0 + by), float(x0 + bx + bw), float(y0 + by + bh)]
+        inv_s = 1.0 / max(float(scale), 1e-6)
+        bbox = [
+            float((x0 + bx) * inv_s),
+            float((y0 + by) * inv_s),
+            float((x0 + bx + bw) * inv_s),
+            float((y0 + by + bh) * inv_s),
+        ]
         mask_frac = float(np.clip(best_area / max(float(w * h), 1.0), 0.0, 1.0))
 
         # Project object centroid into camera frame using active hand depth
@@ -130,21 +138,19 @@ class OpenCVManipulatedObjectTracker:
         mask_frac: float,
         obj_cam: np.ndarray,
     ) -> _TrackedObj:
-        best_tid: int | None = None
-        best_score = 0.0
+        candidates: list[tuple[float, int]] = []
         for tid, tr in self._tracks.items():
             if frame_idx - tr.last_seen_frame > 30:
                 continue
             iou = _bbox_iou(tr.bbox_xyxy, bbox)
             c_old = np.array([0.5 * (tr.bbox_xyxy[0] + tr.bbox_xyxy[2]), 0.5 * (tr.bbox_xyxy[1] + tr.bbox_xyxy[3])])
             c_new = np.array([0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])])
-            dist_score = max(0.0, 1.0 - float(np.linalg.norm(c_old - c_new)) / max(float(self.intrinsics.width) * 0.25, 1.0))
-            sim = 0.65 * iou + 0.35 * dist_score
-            if sim > best_score:
-                best_score = sim
-                best_tid = tid
+            dist_sim = max(0.0, 1.0 - float(np.linalg.norm(c_old - c_new)) / max(float(self.intrinsics.width) * 0.25, 1.0))
+            sim = 0.65 * iou + 0.35 * dist_sim
+            candidates.append((sim, tid))
 
-        if best_tid is not None and best_score >= 0.25:
+        best_sim, best_tid = max(candidates, default=(0.0, -1))
+        if best_tid >= 0 and best_sim >= 0.25:
             tr = self._tracks[best_tid]
             tr.bbox_xyxy = bbox
             tr.mask_area_frac = mask_frac
@@ -172,24 +178,38 @@ class OpenCVManipulatedObjectTracker:
         left_hand: HandState,
         right_hand: HandState,
     ) -> list[ManipulatedObjectState]:
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        results_by_tid: dict[int, ManipulatedObjectState] = {}
+        if not left_hand.detected and not right_hand.detected:
+            stale_ids = [tid for tid, tr in self._tracks.items() if frame_idx - tr.last_seen_frame > 90]
+            for tid in stale_ids:
+                del self._tracks[tid]
+            self._prev_gray = None
+            return []
+
+        h_orig, w_orig = bgr.shape[:2]
+        sc = 960.0 / float(w_orig) if w_orig > 960 else 1.0
+        if sc < 0.999:
+            work = cv2.resize(bgr, (max(64, round(w_orig * sc)), max(64, round(h_orig * sc))), interpolation=cv2.INTER_AREA)
+        else:
+            work = bgr
+        gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        objects_by_tid: dict[int, ManipulatedObjectState] = {}
 
         for side, hand in (("left", left_hand), ("right", right_hand)):
-            det = self._extract_object_near_hand(bgr, gray, hand, side)
+            det = self._extract_object_near_hand(work, gray, hand, side, scale=sc)
             if det is None:
                 continue
             bbox, mask_frac, score, obj_cam = det
             tr = self._match_or_create_track(frame_idx, bbox, mask_frac, obj_cam)
-            closed_hand = float(np.mean(hand.finger_curls_5d)) > 0.32 or hand.gripper_aperture_m < 0.08
+            mean_curl_h = float(np.mean(hand.finger_curls_5d))
+            closed_hand = (mean_curl_h > 0.48) or (mean_curl_h > 0.36 and hand.gripper_aperture_m < 0.055)
             in_hand_flag = side if closed_hand else "none"
-            if tr.track_id in results_by_tid:
-                existing = results_by_tid[tr.track_id]
+            existing = objects_by_tid.get(tr.track_id)
+            if existing is not None:
                 if existing.in_hand != "none" and in_hand_flag != "none" and existing.in_hand != in_hand_flag:
                     existing.in_hand = "both"
             else:
                 obj_state = "held" if in_hand_flag != "none" else "approached"
-                results_by_tid[tr.track_id] = ManipulatedObjectState(
+                objects_by_tid[tr.track_id] = ManipulatedObjectState(
                     track_id=tr.track_id,
                     label=tr.label,
                     score=round(score, 4),
@@ -207,7 +227,7 @@ class OpenCVManipulatedObjectTracker:
             del self._tracks[tid]
 
         self._prev_gray = gray
-        return list(results_by_tid.values())
+        return list(objects_by_tid.values())
 
 
 @register_backend(
@@ -217,6 +237,7 @@ class OpenCVManipulatedObjectTracker:
     weights_license="N/A",
     requires_gpu=False,
     notes="CPU-safe hand-proximity motion/contour object tracker.",
+    license_url="https://github.com/opencv/opencv/blob/4.x/LICENSE",
 )
 def build_opencv_motion_roi(intrinsics: CameraIntrinsicsModel) -> OpenCVManipulatedObjectTracker:
     return OpenCVManipulatedObjectTracker(intrinsics=intrinsics)
@@ -229,6 +250,7 @@ def build_opencv_motion_roi(intrinsics: CameraIntrinsicsModel) -> OpenCVManipula
     weights_license="N/A",
     requires_gpu=False,
     notes="CPU-safe hand-excluded foreground contour mask extractor.",
+    license_url="https://github.com/opencv/opencv/blob/4.x/LICENSE",
 )
 def build_opencv_roi_mask(intrinsics: CameraIntrinsicsModel) -> OpenCVManipulatedObjectTracker:
     return OpenCVManipulatedObjectTracker(intrinsics=intrinsics)
@@ -241,6 +263,7 @@ def build_opencv_roi_mask(intrinsics: CameraIntrinsicsModel) -> OpenCVManipulate
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="GPU production open-vocabulary detector (IDEA-Research/grounding-dino-base).",
+    license_url="https://github.com/IDEA-Research/GroundingDINO/blob/main/LICENSE",
 )
 def build_grounding_dino_apache(**_kwargs: Any) -> Any:
     try:
@@ -262,6 +285,7 @@ def build_grounding_dino_apache(**_kwargs: Any) -> Any:
     weights_license="Apache-2.0",
     requires_gpu=True,
     notes="GPU production video object mask propagation (Meta SAM 2.1, Apache-2.0).",
+    license_url="https://github.com/facebookresearch/sam2/blob/main/LICENSE",
 )
 def build_sam21_apache(**_kwargs: Any) -> Any:
     return {
@@ -278,6 +302,7 @@ def build_sam21_apache(**_kwargs: Any) -> Any:
     weights_license="MIT",
     requires_gpu=False,
     notes="Compact MIT-licensed open-vocab detector/captioner (microsoft/Florence-2-base).",
+    license_url="https://huggingface.co/microsoft/Florence-2-base",
 )
 def build_florence2_mit(**_kwargs: Any) -> Any:
     return {

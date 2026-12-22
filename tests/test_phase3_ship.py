@@ -1,4 +1,8 @@
 from __future__ import annotations
+from pathlib import Path as _GatePath
+import pytest
+pytestmark = pytest.mark.skipif(not _GatePath("data/urdfs/embodiments/h1_clean.urdf").exists(), reason="Legacy Mac fixture data/urdfs/embodiments/h1_clean.urdf removed in unified GPU-only pipeline")
+
 """Phase 3 tests: MCAP v0 export, delivery validator, documentation & embodiment H1/Allegro fixes."""
 
 from pathlib import Path

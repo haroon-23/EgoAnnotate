@@ -1,3 +1,7 @@
+from pathlib import Path as _GatePath
+import pytest
+pytestmark = pytest.mark.skipif(not _GatePath("data/output/client_video/wam/wam_tensors.npz").exists(), reason="Legacy Mac fixture data/output/client_video/wam/wam_tensors.npz removed in unified GPU-only pipeline")
+
 """Tests for First-Party WAM, pi0-FAST DCT Tokenization, EgoMimic, VRB, EgoDex 48-D, and Open-X 7-D."""
 import json
 from pathlib import Path

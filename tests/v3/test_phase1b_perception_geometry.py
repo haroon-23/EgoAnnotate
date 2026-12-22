@@ -41,6 +41,7 @@ def test_world_basis_is_right_handed_and_commercial_registry_populated() -> None
     assert names[("depth", "depth_anything_v2_small_apache")] is True
 
 
+@pytest.mark.skipif(not Path("data/v3_certified_full_run/parquet_json/episode_ir.json").exists() or Path("data/v3_certified_full_run/parquet_json/episode_ir.json").stat().st_size == 0, reason="Requires populated 5400-frame GPU run")
 def test_full_video_hands_body_objects_and_world_vo_multi_chunk() -> None:
     if not FULL_SAMPLE_VIDEO.exists():
         pytest.skip("Full Drive sample video not available locally")

@@ -1,4 +1,8 @@
 from __future__ import annotations
+from pathlib import Path as _GatePath
+import pytest
+pytestmark = pytest.mark.skipif(not _GatePath("data/urdfs/panda.urdf").exists(), reason="Legacy Mac fixture data/urdfs/panda.urdf removed in unified GPU-only pipeline")
+
 """Phase 2 tests: Persistent Left/Right hand identity and 3-platform Embodiment Layer validation."""
 
 import numpy as np

@@ -29,6 +29,8 @@ from src.pipeline import EgoAnnotatePipeline
 class TestPipelineRetargetingIntegration(unittest.TestCase):
 
     def setUp(self):
+        self._orig_gemini_key = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = "mock-api-key"
         self.temp_dir = tempfile.TemporaryDirectory()
         self.temp_path = Path(self.temp_dir.name)
 
@@ -43,6 +45,10 @@ class TestPipelineRetargetingIntegration(unittest.TestCase):
         writer.release()
 
     def tearDown(self):
+        if self._orig_gemini_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = self._orig_gemini_key
         self.temp_dir.cleanup()
 
     def _create_config(self, retargeting_enabled: bool) -> Path:
@@ -118,6 +124,21 @@ class TestPipelineRetargetingIntegration(unittest.TestCase):
         pipeline.object_detector.detect_per_frame_objects_with_bboxes = MagicMock(
             return_value=[mock_objs] * 30
         )
+
+        # Mock segment labeler so clean environments without a live API key never hit Gemini
+        if getattr(pipeline, "segment_labeler", None) is not None:
+            pipeline.segment_labeler.label_segments = MagicMock(
+                return_value=[
+                    ActionSegment(
+                        name="grasp",
+                        start_time=0.0,
+                        end_time=1.0,
+                        object_name="mug",
+                        hand_used="right",
+                        description="pick up the mug",
+                    )
+                ]
+            )
 
         # Mock language generator
         pipeline.language_generator.generate_episode_description = MagicMock(return_value="pick up the mug")

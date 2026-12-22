@@ -973,8 +973,11 @@ class EgoAnnotatePipeline:
             if urdf_path:
                 try:
                     txt = Path(urdf_path).read_text(errors="ignore")
-                    if "package://" in txt and Path("data/urdfs/panda.urdf").exists():
-                        urdf_path = "data/urdfs/panda.urdf"
+                    if "package://" in txt:
+                        for _cand in ("urdfs/franka_panda_pybullet.urdf", "data/urdfs/panda.urdf"):
+                            if Path(_cand).exists():
+                                urdf_path = _cand
+                                break
                 except Exception:
                     pass
             report = self.episode_verifier.verify_episode(

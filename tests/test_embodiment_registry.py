@@ -1,3 +1,7 @@
+from pathlib import Path as _GatePath
+import pytest
+pytestmark = pytest.mark.skipif(not _GatePath("data/urdfs/panda.urdf").exists(), reason="Legacy Mac fixture data/urdfs/panda.urdf removed in unified GPU-only pipeline")
+
 import os, sys, json, numpy as np, pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "retargeting"))

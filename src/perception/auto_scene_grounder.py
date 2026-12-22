@@ -186,17 +186,32 @@ def ground_scene_objects_for_video(
         from PIL import Image
 
         for kf_idx, bgr_kf in enumerate(keyframes_bgr[:2]):
-            pil_im = Image.fromarray(cv2.cvtColor(bgr_kf, cv2.COLOR_BGR2RGB))
-            iw, ih = pil_im.size
-            inputs = proc(text=[OPEN_WORLD_MANIPULATION_QUERIES], images=pil_im, return_tensors="pt")
-            with torch.no_grad():
-                outputs = mdl(**inputs)
-            target_sizes = torch.Tensor([[ih, iw]])
-            res = proc.post_process_object_detection(outputs=outputs, target_sizes=target_sizes, threshold=0.04)[0]
-
-            scores = res["scores"].cpu().numpy()
-            labels = res["labels"].cpu().numpy()
-            boxes = res["boxes"].cpu().numpy()
+            try:
+                pil_im = Image.fromarray(cv2.cvtColor(bgr_kf, cv2.COLOR_BGR2RGB))
+                iw, ih = pil_im.size
+                inputs = proc(text=[OPEN_WORLD_MANIPULATION_QUERIES], images=pil_im, return_tensors="pt")
+                with torch.no_grad():
+                    outputs = mdl(**inputs)
+                target_sizes = torch.tensor([[ih, iw]])
+                if hasattr(proc, "post_process_grounded_object_detection"):
+                    res = proc.post_process_grounded_object_detection(
+                        outputs=outputs, target_sizes=target_sizes, threshold=0.04
+                    )[0]
+                elif hasattr(proc, "post_process_object_detection"):
+                    res = proc.post_process_object_detection(
+                        outputs=outputs, target_sizes=target_sizes, threshold=0.04
+                    )[0]
+                else:
+                    res = proc.image_processor.post_process_object_detection(
+                        outputs=outputs, target_sizes=target_sizes, threshold=0.04
+                    )[0]
+                scores = res["scores"].detach().cpu().numpy()
+                raw_labels = res["labels"]
+                labels = raw_labels.detach().cpu().numpy() if hasattr(raw_labels, "detach") else list(raw_labels)
+                boxes = res["boxes"].detach().cpu().numpy()
+            except Exception as exc:
+                print(f"[WARN] OWL-ViT inference warning: {exc}")
+                continue
 
             for sc, lb_i, bx in zip(scores, labels, boxes):
                 x1, y1, x2, y2 = float(bx[0] / iw), float(bx[1] / ih), float(bx[2] / iw), float(bx[3] / ih)
@@ -207,7 +222,7 @@ def ground_scene_objects_for_video(
                 if area < 0.006 or area > 0.52 or bw < 0.05 or bh < 0.05:
                     continue
 
-                q_str = OPEN_WORLD_MANIPULATION_QUERIES[int(lb_i)]
+                q_str = str(lb_i) if isinstance(lb_i, str) else OPEN_WORLD_MANIPULATION_QUERIES[int(lb_i)]
                 canon_name = QUERY_TO_CANONICAL_NOUN.get(q_str, q_str.title())
                 bcx, bcy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
                 b_arr = np.array([x1, y1, x2, y2], dtype=np.float32)

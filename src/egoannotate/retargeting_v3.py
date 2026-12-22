@@ -10,10 +10,14 @@ from typing import Any
 
 import numpy as np
 import yaml
-from scipy.signal import savgol_filter
+from scipy.signal import butter, savgol_filter, sosfiltfilt
 from scipy.spatial.transform import Rotation
 
 from src.egoannotate.config import RetargetingConfig
+from src.egoannotate.ik_batched import (
+    clamp_targets_to_workspace,
+    solve_arm_trajectory_ik_batched,
+)
 from src.egoannotate.schemas import AtomicActionSegment, FrameAnnotation
 
 
@@ -42,6 +46,7 @@ class EmbodimentTrajectory:
     fk_pos_error_mm: np.ndarray
     metrics: dict[str, Any]
     segment_feasibility: list[dict[str, Any]]
+    feasible_mask: np.ndarray | None = None
 
 
 def _parse_floats(raw: str | None, default: list[float]) -> np.ndarray:
@@ -180,10 +185,32 @@ def parse_mjcf_kinematic_chains(mjcf_path: Path) -> tuple[list[KinematicJoint], 
     return all_joints, chains
 
 
+_CHAIN_CACHE: dict[tuple[str, int], tuple[list[KinematicJoint], dict[str, list[KinematicJoint]]]] = {}
+_YAML_SPEC_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def _load_embodiment_yaml_cached(yaml_path: Path) -> dict[str, Any]:
+    rp = yaml_path.resolve()
+    key = (str(rp), int(rp.stat().st_mtime_ns))
+    cached = _YAML_SPEC_CACHE.get(key)
+    if cached is None:
+        cached = yaml.safe_load(rp.read_text(encoding="utf-8")) or {}
+        _YAML_SPEC_CACHE[key] = cached
+    return dict(cached)
+
+
 def load_kinematic_chains(model_path: Path) -> tuple[list[KinematicJoint], dict[str, list[KinematicJoint]]]:
-    if model_path.suffix.lower() == ".xml":
-        return parse_mjcf_kinematic_chains(model_path)
-    return parse_urdf_kinematic_chains(model_path)
+    rp = model_path.resolve()
+    key = (str(rp), int(rp.stat().st_mtime_ns))
+    cached = _CHAIN_CACHE.get(key)
+    if cached is None:
+        cached = (
+            parse_mjcf_kinematic_chains(rp)
+            if rp.suffix.lower() == ".xml"
+            else parse_urdf_kinematic_chains(rp)
+        )
+        _CHAIN_CACHE[key] = cached
+    return cached[0], dict(cached[1])
 
 
 def _select_arm_chain(chains: dict[str, list[KinematicJoint]], ee_spec: str) -> list[KinematicJoint]:
@@ -246,13 +273,38 @@ def solve_arm_trajectory_ik(
     max_vel_radps: float,
     enforce_limits: bool = True,
     smooth_window: int = 7,
+    clamp_reach: bool = True,
+    ik_backend: str = "auto",
+    table_z_m: float | None = None,
+    target_quats_xyzw: np.ndarray | None = None,
+    orientation_weight: float = 0.0,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
-    """Warm-started damped-least-squares analytic-Jacobian IK across all frames 0..N-1."""
+    """Vectorized GPU/CPU batched IK across frames 0..N-1 (with SciPy fallback)."""
     actuated = [j for j in chain if j.joint_type in ("revolute", "continuous", "prismatic")]
     n_frames = len(targets_base_m)
     dof = len(actuated)
     if dof == 0 or n_frames == 0:
-        return [], np.zeros((n_frames, 0), dtype=np.float32), np.zeros((n_frames, 3), dtype=np.float32), np.zeros(n_frames, dtype=np.float32)
+        return (
+            [],
+            np.zeros((n_frames, 0), dtype=np.float32),
+            np.zeros((n_frames, 3), dtype=np.float32),
+            np.zeros(n_frames, dtype=np.float32),
+        )
+    if ik_backend != "scipy":
+        q_b, ee_b, err_b, _ = solve_arm_trajectory_ik_batched(
+            chain=chain,
+            targets_base_m=targets_base_m,
+            dt_s=dt_s,
+            max_vel_radps=max_vel_radps,
+            enforce_limits=enforce_limits,
+            smooth_window=smooth_window,
+            clamp_reach=clamp_reach,
+            backend=ik_backend,
+        table_z_m=table_z_m,
+        target_quats_xyzw=target_quats_xyzw,
+        orientation_weight=orientation_weight,
+    )
+        return [j.name for j in actuated], q_b, ee_b, err_b
 
     lows = np.array([j.lower for j in actuated], dtype=np.float64)
     highs = np.array([j.upper for j in actuated], dtype=np.float64)
@@ -329,6 +381,7 @@ def _build_arm_targets(
     table_z_m: float,
     enforce_table_clearance: bool,
     table_z_margin_m: float,
+    dt_s: float = 1.0 / 30.0,
 ) -> np.ndarray:
     """Map human world-frame wrist trajectory into the robot's reachable workspace with table clearance."""
     raw = []
@@ -349,6 +402,21 @@ def _build_arm_targets(
     for c in range(3):
         arr[:, c] = np.interp(t_idx, v_idx, arr[v_idx, c])
 
+    # Physics-aware spike clamp (<= 1.4 m/s) + zero-phase 3.0 Hz low-pass before IK
+    if len(arr) >= 3:
+        max_step_m = min(0.05, 1.4 * max(float(dt_s), 1e-3))
+        filtered = arr.copy()
+        for i in range(1, len(filtered)):
+            delta = filtered[i] - filtered[i - 1]
+            dist = float(np.linalg.norm(delta))
+            if dist > max_step_m:
+                filtered[i] = filtered[i - 1] + delta * (max_step_m / dist)
+        sample_hz = 1.0 / max(float(dt_s), 1e-4)
+        if len(filtered) >= 15 and sample_hz > 8.0:
+            sos = butter(3, 3.0 / (0.5 * sample_hz), btype="low", output="sos")
+            filtered = sosfiltfilt(sos, filtered, axis=0, padlen=min(12, len(filtered) - 1))
+        arr = filtered
+
     human_center = np.median(arr, axis=0)
     rel = (arr - human_center[None, :]) * float(workspace_scale)
     # Clamp radial excursion to 0.32m around robot workspace center so targets stay inside physical reach
@@ -362,42 +430,96 @@ def _build_arm_targets(
     return targets
 
 
+def _extract_anatomical_hand_dof(hand: Any, lower_rad: float, upper_rad: float) -> np.ndarray:
+    """Extract 22D anatomical joint angles (5x MCP/PIP/DIP flexion + 5x abduction + 2x thumb/wrist)
+    from 21 3D hand landmarks when available, falling back cleanly to 5D anatomical finger curls.
+    """
+    span = max(upper_rad - lower_rad, 1e-4)
+    curls = np.asarray(getattr(hand, "finger_curls_5d", [0.0] * 5), dtype=np.float64)
+    if curls.size < 5:
+        curls = np.zeros(5, dtype=np.float64)
+    lm3 = getattr(hand, "landmarks_3d_cam_m", None) or getattr(hand, "landmarks_3d_world_m", None)
+    if lm3 is not None and len(lm3) >= 21:
+        pts = np.asarray(lm3[:21], dtype=np.float64)
+        if np.all(np.isfinite(pts)) and float(np.linalg.norm(pts[9] - pts[0])) > 1e-4:
+            chains = ((0, 1, 2, 3, 4), (0, 5, 6, 7, 8), (0, 9, 10, 11, 12), (0, 13, 14, 15, 16), (0, 17, 18, 19, 20))
+            flex_mcp, flex_pip, flex_dip, abd = [], [], [], []
+            ref_axis = pts[10] - pts[9]
+            ref_u = ref_axis / max(float(np.linalg.norm(ref_axis)), 1e-6)
+
+            def _bend(a: np.ndarray, b: np.ndarray) -> float:
+                na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+                if na < 1e-6 or nb < 1e-6:
+                    return 0.0
+                return float(np.arccos(float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))))
+
+            for f_i, (i0, i1, i2, i3, i4) in enumerate(chains):
+                v01, v12, v23, v34 = pts[i1] - pts[i0], pts[i2] - pts[i1], pts[i3] - pts[i2], pts[i4] - pts[i3]
+                flex_mcp.append(_bend(v01, v12))
+                flex_pip.append(_bend(v12, v23))
+                flex_dip.append(_bend(v23, v34))
+                v12_u = v12 / max(float(np.linalg.norm(v12)), 1e-6)
+                spread = float(np.arccos(np.clip(np.dot(v12_u, ref_u), -1.0, 1.0))) * (0.35 if f_i != 2 else 0.0)
+                abd.append(spread)
+            thumb_opp = float(np.clip(float(np.linalg.norm(pts[4] - pts[8])) / max(float(np.linalg.norm(pts[9] - pts[0])), 1e-3), 0.0, 1.5))
+            palm_arch = float(np.clip(abs(curls[4] - curls[1]), 0.0, 1.0)) * 0.45
+            raw22 = np.array(flex_mcp + flex_pip + flex_dip + abd + [thumb_opp, palm_arch], dtype=np.float64)
+            return np.clip(raw22, lower_rad, upper_rad)
+
+    out22 = np.zeros(22, dtype=np.float64)
+    for j in range(22):
+        f_i = j % 5
+        tier = j // 5
+        scale = 1.0 if tier == 0 else (0.85 if tier == 1 else (0.70 if tier == 2 else 0.30))
+        out22[j] = lower_rad + curls[f_i] * span * scale
+    return np.clip(out22, lower_rad, upper_rad)
+
+
 def _map_dexterous_hand_joints(
     frames: list[FrameAnnotation],
     sides: list[str],
     joints_per_hand: int,
     lower_rad: float,
     upper_rad: float,
+    dt_s: float = 1.0 / 30.0,
 ) -> tuple[list[str], np.ndarray]:
-    """Map 5D anatomical finger curls to arbitrary N-DoF dexterous hands (e.g. Allegro 16-DoF or G1 10-DoF)."""
+    """EgoScale-aligned dexterous hand retargeting with dt-scaled velocity clamp (<= 2.0 rad/s)."""
     n = len(frames)
     names: list[str] = []
     cols: list[np.ndarray] = []
-    span = upper_rad - lower_rad
+    t_idx = np.arange(n, dtype=np.float64)
+    max_dq = min(0.08, 2.0 * max(float(dt_s), 1e-3))
 
     for side in sides:
-        curls = np.array(
-            [
-                (f.left_hand if side == "left" else f.right_hand).finger_curls_5d
-                if (f.left_hand if side == "left" else f.right_hand).detected
-                else [0.0, 0.0, 0.0, 0.0, 0.0]
-                for f in frames
-            ],
-            dtype=np.float64,
-        )
+        valid_mask = np.array([(f.left_hand if side == "left" else f.right_hand).detected for f in frames], dtype=bool)
+        raw_mat = np.zeros((n, max(joints_per_hand, 1)), dtype=np.float64)
+        for i, f in enumerate(frames):
+            h = f.left_hand if side == "left" else f.right_hand
+            if h.detected:
+                dof22 = _extract_anatomical_hand_dof(h, lower_rad, upper_rad)
+                for j in range(joints_per_hand):
+                    raw_mat[i, j] = dof22[j % len(dof22)]
+
+        if n > 0 and np.any(valid_mask) and not np.all(valid_mask):
+            v_idx = np.where(valid_mask)[0]
+            for j in range(joints_per_hand):
+                raw_mat[:, j] = np.interp(t_idx, v_idx, raw_mat[v_idx, j])
+
+        if n >= 2:
+            alpha = 0.25
+            for i in range(1, n):
+                ema = alpha * raw_mat[i] + (1.0 - alpha) * raw_mat[i - 1]
+                step = np.clip(ema - raw_mat[i - 1], -max_dq, max_dq)
+                raw_mat[i] = np.clip(raw_mat[i - 1] + step, lower_rad, upper_rad)
+
         for j in range(joints_per_hand):
-            finger_idx = j % 5
-            joint_tier = j // 5
-            # Distal joints bend proportionally with proximal curl
-            scale = 1.0 if joint_tier == 0 else (0.85 if joint_tier == 1 else 0.70)
-            q_col = np.clip(lower_rad + curls[:, finger_idx] * span * scale, lower_rad, upper_rad)
             names.append(f"{side}_finger_j{j}")
-            cols.append(q_col.astype(np.float32))
+            cols.append(np.clip(raw_mat[:, j], lower_rad, upper_rad).astype(np.float32))
 
     mat = np.column_stack(cols).astype(np.float64) if cols else np.zeros((n, 0), dtype=np.float64)
-    if n >= 7 and mat.shape[1] > 0:
+    if n >= 11 and mat.shape[1] > 0:
         for k in range(mat.shape[1]):
-            mat[:, k] = np.clip(savgol_filter(mat[:, k], window_length=7, polyorder=2), lower_rad, upper_rad)
+            mat[:, k] = np.clip(savgol_filter(mat[:, k], window_length=11, polyorder=3), lower_rad, upper_rad)
     return names, mat.astype(np.float32)
 
 
@@ -408,7 +530,7 @@ def retarget_embodiment_from_yaml(
     cfg: RetargetingConfig,
 ) -> EmbodimentTrajectory:
     """Retarget an episode purely from a declarative YAML + URDF/MJCF config (zero code edits per robot)."""
-    spec: dict[str, Any] = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    spec: dict[str, Any] = _load_embodiment_yaml_cached(yaml_path)
     name = str(spec.get("name", yaml_path.stem))
     emb_class = str(spec.get("embodiment_class", "custom"))
     n_frames = len(frames)
@@ -449,6 +571,7 @@ def retarget_embodiment_from_yaml(
             table_z_m=float(arm_cfg.get("table_z_m", 0.0)),
             enforce_table_clearance=cfg.enforce_table_clearance,
             table_z_margin_m=cfg.table_z_margin_m,
+            dt_s=dt_s,
         )
         arm_targets_by_side[side] = targets
 
@@ -472,13 +595,21 @@ def retarget_embodiment_from_yaml(
         ee_spec = str(arm_cfg.get("ee_link", "auto"))
         chain = _select_arm_chain(chains, ee_spec)
         targets = arm_targets_by_side[side]
+        if cfg.clamp_workspace_reach:
+            targets = clamp_targets_to_workspace(targets, chain)
+        arm_quats = np.array([(f.left_hand if side == "left" else f.right_hand).wrist_quat_xyzw_world for f in frames], dtype=np.float32)
         j_names, q_arm, ee_ach, err_mm = solve_arm_trajectory_ik(
             chain=chain,
             targets_base_m=targets,
             dt_s=dt_s,
-            max_vel_radps=float(arm_cfg.get("max_joint_vel_radps", 2.4)),
+            max_vel_radps=min(float(arm_cfg.get("max_joint_vel_radps", 2.0)), 1.9),
             enforce_limits=cfg.enforce_joint_limits,
             smooth_window=cfg.smoothness_window,
+            clamp_reach=cfg.clamp_workspace_reach,
+            ik_backend=cfg.ik_backend,
+            table_z_m=(float(arm_cfg.get("table_z_m", 0.0)) if cfg.enforce_table_clearance else None),
+            target_quats_xyzw=arm_quats,
+            orientation_weight=float(arm_cfg.get("orientation_weight", 0.08)),
         )
         prefixed = [f"{side}_{jn}" for jn in j_names]
         all_joint_names.extend(prefixed)
@@ -522,6 +653,7 @@ def retarget_embodiment_from_yaml(
             joints_per_hand=int(dh.get("joints_per_hand", 16)),
             lower_rad=float(dh.get("lower_rad", 0.0)),
             upper_rad=float(dh.get("upper_rad", 1.55)),
+            dt_s=dt_s,
         )
         all_joint_names.extend(d_names)
         q_blocks.append(d_mat)
@@ -578,11 +710,49 @@ def retarget_embodiment_from_yaml(
     else:
         smooth_score = 1.0
 
-    ik_score = float(np.clip(1.0 - mean_fk_mm / 150.0, 0.0, 1.0)) if arm_err_list else 1.0
-    overall_feasibility = round(
-        0.40 * ik_score + 0.25 * (limit_pct / 100.0) + 0.20 * smooth_score + 0.15 * (table_pct / 100.0),
-        4,
-    )
+    feasible_mask = np.ones(n_frames, dtype=bool)
+    if qpos.ndim == 2 and qpos.shape[1] > 0:
+        feasible_mask &= np.all(np.isfinite(qpos), axis=1)
+        if n_frames >= 2:
+            dq_speed = np.max(np.abs(np.diff(qpos.astype(np.float64), axis=0)) / max(dt_s, 1e-4), axis=1)
+            max_allowed_v = max((float(a.get("max_joint_vel_radps", 2.8)) for a in arms_spec), default=6.0) * 1.15
+            speed_ok = np.ones(n_frames, dtype=bool)
+            speed_ok[1:] = dq_speed <= max_allowed_v
+            feasible_mask &= speed_ok
+    if arm_err_list:
+        feasible_mask &= fk_err_mm <= 50.0
+        for arm_cfg, ee_ach in zip(arms_spec, arm_achieved_list):
+            min_z_f = float(arm_cfg.get("table_z_m", -1.0)) - 0.02
+            feasible_mask &= ee_ach[:, 2] >= min_z_f
+    elif spec.get("dexterous_hand"):
+        dh_sides = [str(s) for s in spec["dexterous_hand"].get("sides", ["right"])]
+        hand_det_mask = np.array(
+            [
+                any((f.left_hand if sd == "left" else f.right_hand).detected for sd in dh_sides)
+                for f in frames
+            ],
+            dtype=bool,
+        )
+        feasible_mask &= hand_det_mask
+    feasible_pct = float(np.mean(feasible_mask) * 100.0) if n_frames > 0 else 0.0
+
+    if arm_err_list:
+        ik_score = float(np.clip(1.0 - mean_fk_mm / 150.0, 0.0, 1.0))
+        overall_feasibility = round(
+            0.40 * ik_score + 0.25 * (limit_pct / 100.0) + 0.20 * smooth_score + 0.15 * (table_pct / 100.0),
+            4,
+        )
+    elif spec.get("dexterous_hand"):
+        det_score = feasible_pct / 100.0
+        overall_feasibility = round(
+            0.45 * det_score + 0.30 * (limit_pct / 100.0) + 0.25 * smooth_score,
+            4,
+        )
+    else:
+        overall_feasibility = round(
+            0.40 + 0.30 * (limit_pct / 100.0) + 0.30 * smooth_score,
+            4,
+        )
 
     seg_feas: list[dict[str, Any]] = []
     for seg in segments:
@@ -617,9 +787,11 @@ def retarget_embodiment_from_yaml(
             "table_clearance_pct": round(table_pct, 2),
             "bimanual_clearance_pct": round(bimanual_ok_pct, 2),
             "smoothness_score": round(smooth_score, 4),
+            "feasible_frame_pct": round(feasible_pct, 2),
             "overall_feasibility": overall_feasibility,
         },
         segment_feasibility=seg_feas,
+        feasible_mask=feasible_mask,
     )
 
 

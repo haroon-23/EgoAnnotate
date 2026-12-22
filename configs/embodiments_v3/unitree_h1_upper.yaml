@@ -5,16 +5,16 @@ bimanual_min_sep_m: 0.12
 arms:
   - side: left
     ee_link: left_hand_tcp
-    workspace_center_m: [0.34, 0.22, 0.16]
-    workspace_scale: 0.60
+    workspace_center_m: [0.42, 0.52, 0.25]
+    workspace_scale: 0.50
     table_z_m: -0.30
-    max_joint_vel_radps: 2.8
+    max_joint_vel_radps: 2.5
   - side: right
     ee_link: right_hand_tcp
-    workspace_center_m: [0.34, -0.22, 0.16]
-    workspace_scale: 0.60
+    workspace_center_m: [0.42, -0.52, 0.25]
+    workspace_scale: 0.50
     table_z_m: -0.30
-    max_joint_vel_radps: 2.8
+    max_joint_vel_radps: 2.5
 dexterous_hand:
   sides: [left, right]
   joints_per_hand: 10

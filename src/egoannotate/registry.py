@@ -18,6 +18,7 @@ COMMERCIAL_PERMISSIVE_LICENSES = frozenset(
         "CC0-1.0",
         "Unlicense",
         "Internal-Math",
+        "NVIDIA-Open-Model-License",
     }
 )
 
@@ -37,6 +38,7 @@ class BackendSpec:
     requires_gpu: bool = False
     is_paid_api: bool = False
     notes: str = ""
+    license_url: str = ""
 
 
 class PluginRegistry:
@@ -57,6 +59,7 @@ class PluginRegistry:
         requires_gpu: bool = False,
         is_paid_api: bool = False,
         notes: str = "",
+        license_url: str = "",
     ) -> None:
         if commercial_ok is None:
             code_ok = code_license in COMMERCIAL_PERMISSIVE_LICENSES
@@ -72,6 +75,7 @@ class PluginRegistry:
             requires_gpu=requires_gpu,
             is_paid_api=is_paid_api,
             notes=notes,
+            license_url=license_url,
         )
         self._items.setdefault(stage, {})[name] = spec
 
@@ -121,6 +125,7 @@ class PluginRegistry:
                         "requires_gpu": s.requires_gpu,
                         "is_paid_api": s.is_paid_api,
                         "notes": s.notes,
+                        "license_url": s.license_url,
                     }
                 )
         return rows
@@ -139,6 +144,7 @@ def register_backend(
     requires_gpu: bool = False,
     is_paid_api: bool = False,
     notes: str = "",
+    license_url: str = "",
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator to register a backend factory with commercial license metadata."""
 
@@ -153,6 +159,7 @@ def register_backend(
             requires_gpu=requires_gpu,
             is_paid_api=is_paid_api,
             notes=notes,
+            license_url=license_url,
         )
         return fn
 

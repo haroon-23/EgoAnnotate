@@ -1,0 +1,13 @@
+{
+  "consent_id": "SCREU-IND-2026-BATCH01",
+  "collector_id": "Avinash_2026",
+  "collection_date": "2026-10-15",
+  "purpose": "Commercial egocentric robotics manipulation dataset collection and VLA model training",
+  "license": "Commercial proprietary transfer under signed participant data release agreement",
+  "retention_policy": "Retained for active model training and audit compliance; deletion on verified subject request",
+  "dpdp_lawful_basis": "Explicit informed written consent under Section 6 of India DPDP Act 2023",
+  "subject_acknowledged": true,
+  "consent_status": "VERIFIED_WRITTEN_CONSENT",
+  "audio_captured": false,
+  "face_redaction_applied": true
+}

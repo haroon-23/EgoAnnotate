@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+import subprocess
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -21,7 +22,9 @@ from src.egoannotate.video_io import compute_file_sha256
 
 _PLUGIN_MODULES = (
     "src.egoannotate.geometry_world",
+    "src.egoannotate.gpu_backends_v4",
     "src.egoannotate.perception_hands",
+    "src.egoannotate.perception_hands_rtmw",
     "src.egoannotate.perception_objects",
     "src.egoannotate.semantics",
 )
@@ -37,6 +40,9 @@ class JobQueueStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -150,12 +156,24 @@ class JobQueueStore:
             jid = str(job["job_id"])
             self.update_status(jid, "RUNNING", inc_attempts=True)
             try:
+                from src.egoannotate.metric_sensors import discover_video_sensor_sidecars
+
+                vp_job = Path(job["video_path"])
+                sidecars = discover_video_sensor_sidecars(vp_job)
                 cfg = load_config(profile=str(job["profile"]))
+                if sidecars["calibration_yaml"]:
+                    cfg.geometry.calibration_yaml = sidecars["calibration_yaml"]
+                if sidecars["metric_depth_path"]:
+                    cfg.geometry.metric_depth_path = sidecars["metric_depth_path"]
+                if sidecars["imu_path"]:
+                    cfg.geometry.imu_path = sidecars["imu_path"]
+                if sidecars["external_tactile_path"]:
+                    cfg.tactile.external_tactile_path = sidecars["external_tactile_path"]
                 pipe = EgoAnnotateV3Pipeline(cfg=cfg)
-                pipe.run_video(Path(job["video_path"]), Path(job["output_dir"]), episode_id=jid)
+                pipe.run_video(vp_job, Path(job["output_dir"]), episode_id=jid)
                 rep_p = str(Path(job["output_dir"]) / "run_report.json")
                 self.update_status(jid, "COMPLETED", report_path=rep_p, error=None)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.update_status(jid, "FAILED", error=str(exc))
             return self.get_job(jid) or job
 

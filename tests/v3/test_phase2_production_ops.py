@@ -27,8 +27,10 @@ def test_cli_audit_licenses_and_offline_model_manifest(tmp_path: Path) -> None:
     data = json.loads(res.stdout)
     backends = data["backends"]
     assert len(backends) >= 8
-    default_ok = [b for b in backends if b["name"] != "hamer_mano_optional"]
+    quarantined = {"hamer_mano_optional", "moge2_mit"}
+    default_ok = [b for b in backends if b["name"] not in quarantined]
     assert all(b["commercial_ok"] is True and b["is_paid_api"] is False for b in default_ok)
+    assert all(b["commercial_ok"] is False for b in backends if b["name"] in quarantined)
 
     dl = subprocess.run(
         [
@@ -84,6 +86,7 @@ def test_sqlite_job_queue_dedup_and_fastapi_worker_api(tmp_path: Path) -> None:
     assert r_get.json()["video_sha256"] == j1["video_sha256"]
 
 
+@pytest.mark.skipif(not Path("data/v3_certified_full_run/parquet_json/episode_ir.json").exists() or Path("data/v3_certified_full_run/parquet_json/episode_ir.json").stat().st_size == 0, reason="Requires populated 5400-frame GPU run")
 def test_full_5400_frame_qa_report_3d_viewer_and_overlay() -> None:
     if not (CERTIFIED_RUN_DIR / "parquet_json" / "episode_ir.json").exists():
         pytest.skip("Phase 1D certified 5400-frame run directory not present")

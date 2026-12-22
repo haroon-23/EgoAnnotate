@@ -26,7 +26,7 @@ import h5py
 import numpy as np
 import pytest
 
-from tests.hermetic_stubs import scipy_stub_for_import
+from hermetic_stubs import scipy_stub_for_import
 
 with scipy_stub_for_import():
     from src.dataset_exporter import DatasetExporter, ExporterConfig

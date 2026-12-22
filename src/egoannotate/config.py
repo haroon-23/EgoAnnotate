@@ -26,17 +26,22 @@ DISALLOWED_COMMERCIAL_TOKENS = (
     "vggt",
     "yolo-world",
     "sam3",
+    "unik3d",
+    "moge2",
+    "moge-2",
 )
 
 
 class RuntimeConfig(BaseModel):
-    profile: Literal["auto", "cpu_smoke", "gpu_prod"] = "auto"
+    profile: Literal["auto", "cpu_smoke", "gpu_prod", "gpu_prod_strict_clean", "gpu_t4_strict_clean", "gpu_v5_sota"] = "auto"
     device: Literal["auto", "cpu", "cuda"] = "auto"
     mixed_precision: Literal["fp32", "fp16", "bf16"] = "fp32"
     num_workers: int = Field(default=2, ge=1, le=64)
     chunk_size_frames: int = Field(default=300, ge=30, le=3600)
     chunk_overlap_frames: int = Field(default=15, ge=0, le=120)
     target_fps: float = Field(default=30.0, gt=1.0, le=120.0)
+    normalize_fps_cfr: bool = True
+    use_nvdec: bool = True
     process_full_video: bool = Field(
         default=True,
         description="Must remain True for full-length video certification (frames 0..N-1).",
@@ -44,6 +49,7 @@ class RuntimeConfig(BaseModel):
     cache_dir: str = ".ego_cache"
     offline_mode: bool = False
     allow_non_commercial_plugins: bool = False
+    fail_on_degradation: bool = False
 
 
 class PerceptionConfig(BaseModel):
@@ -53,12 +59,13 @@ class PerceptionConfig(BaseModel):
     segmenter_backend: str = "opencv_roi_mask"
     hand_min_detection_conf: float = Field(default=0.35, ge=0.05, le=0.99)
     hand_min_tracking_conf: float = Field(default=0.45, ge=0.05, le=0.99)
-    max_num_hands: int = Field(default=2, ge=1, le=2)
+    max_num_hands: int = Field(default=4, ge=1, le=6)
     enable_upper_body: bool = True
     body_sample_stride: int = Field(default=1, ge=1, le=10)
     smoothing_method: Literal["one_euro", "savgol", "none"] = "one_euro"
     one_euro_min_cutoff: float = Field(default=1.5, gt=0.0)
     one_euro_beta: float = Field(default=0.05, ge=0.0)
+    gpu_batch_size: int = Field(default=16, ge=1, le=128)
     open_vocab_prompts: list[str] = Field(
         default_factory=lambda: [
             "bottle",
@@ -79,6 +86,11 @@ class PerceptionConfig(BaseModel):
 class GeometryConfig(BaseModel):
     vo_backend: str = "opencv_essential_vo"
     depth_backend: str = "none"
+    depth_provenance: Literal[
+        "auto",
+        "estimated_metric_monocular",
+        "calibrated_stereo_imu",
+    ] = "auto"
     auto_estimate_intrinsics: bool = True
     estimate_distortion: bool = True
     assumed_palm_width_m: float = Field(default=0.085, gt=0.05, lt=0.12)
@@ -88,6 +100,10 @@ class GeometryConfig(BaseModel):
     vo_resize_width: int = Field(default=640, ge=160, le=1920)
     depth_sample_stride: int = Field(default=5, ge=1, le=60)
     calibration_yaml: str | None = None
+    calibration_json: str | None = None
+    require_calibrated_intrinsics: bool = False
+    metric_depth_path: str | None = None
+    imu_path: str | None = None
 
 
 class BehaviorConfig(BaseModel):
@@ -110,6 +126,8 @@ class TactileConfig(BaseModel):
 class SemanticConfig(BaseModel):
     vlm_backend: str = "geometric_grounded"
     model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct"
+    vllm_base_url: str | None = None
+    vllm_api_key: str = "EMPTY"
     max_keyframes_per_segment: int = Field(default=4, ge=1, le=16)
     generate_paraphrases: bool = True
     verify_against_geometry: bool = True
@@ -136,13 +154,15 @@ class RetargetingConfig(BaseModel):
         ]
     )
     embodiment_config_dir: str = "configs/embodiments"
+    ik_backend: Literal["auto", "torch_batched", "pyroki", "scipy"] = "auto"
+    clamp_workspace_reach: bool = True
     enforce_joint_limits: bool = True
     enforce_table_clearance: bool = True
     table_z_margin_m: float = Field(default=0.01, ge=0.0, le=0.2)
     smoothness_window: int = Field(default=7, ge=3, le=31)
 
 
-ExportFormat = Literal["lerobot_v3", "rlds", "hdf5", "parquet_json"]
+ExportFormat = Literal["lerobot_v3", "rlds", "hdf5", "parquet_json", "mcap"]
 
 
 def _default_export_formats() -> list[ExportFormat]:
@@ -152,17 +172,27 @@ def _default_export_formats() -> list[ExportFormat]:
 class ExportConfig(BaseModel):
     formats: list[ExportFormat] = Field(default_factory=_default_export_formats)
     include_groot_modality_json: bool = True
+    sharded_lerobot_v3: bool = True
+    generate_dataset_card: bool = True
+    emit_gate_artifacts: bool = True
     video_crf: int = Field(default=24, ge=14, le=35)
     render_qa_overlay: bool = True
     export_3d_viewer: bool = True
     generate_html_report: bool = True
+    export_robot_replay: bool = True
+    replay_control_hz: float = Field(default=100.0, ge=20.0, le=500.0)
 
 
 class PrivacyConfig(BaseModel):
     enable_face_blur: bool = True
+    enable_gpu_head_blur: bool = False
+    enable_ocr_blur: bool = False
     strip_audio: bool = True
     verify_zero_unblurred_faces: bool = True
+    use_gpu_blur: bool = True
+    use_nvenc: bool = True
     blur_sigma: float = Field(default=28.0, ge=5.0, le=80.0)
+    consent_manifest_path: str | None = None
 
 
 class PipelineConfig(BaseModel):
@@ -242,4 +272,44 @@ def load_config(
     cfg = PipelineConfig.model_validate(raw)
     if cfg.runtime.device == "auto":
         cfg.runtime.device = "cuda" if has_cuda_gpu() else "cpu"
+    import os as _os
+    env_tier = _os.environ.get("EGOANNOTATE_EXPORT_TIER", "").strip().lower()
+    if env_tier in ("train_only", "qa_sample", "minimal", "standard", "full"):
+        apply_export_tier(cfg, env_tier)
+    if _os.environ.get("EGOANNOTATE_STRICT_NO_FALLBACK", "").strip() in ("1", "true", "yes"):
+        cfg.runtime.fail_on_degradation = True
+    return cfg
+
+
+def apply_export_tier(cfg: PipelineConfig, tier: str = "full") -> PipelineConfig:
+    """Configure output footprint tier: train_only (max throughput), qa_sample, minimal, standard, or full."""
+    t = str(tier).strip().lower()
+    if t == "train_only":
+        cfg.export.formats = ["lerobot_v3"]
+        cfg.export.export_robot_replay = False
+        cfg.export.emit_gate_artifacts = False
+        cfg.export.render_qa_overlay = False
+        cfg.export.export_3d_viewer = False
+        cfg.export.generate_html_report = False
+        cfg.export.generate_dataset_card = True
+    elif t == "qa_sample":
+        cfg.export.formats = ["lerobot_v3", "parquet_json"]
+        cfg.export.export_robot_replay = False
+        cfg.export.emit_gate_artifacts = True
+        cfg.export.render_qa_overlay = True
+        cfg.export.export_3d_viewer = False
+        cfg.export.generate_html_report = True
+        cfg.export.generate_dataset_card = True
+    elif t == "minimal":
+        cfg.export.formats = ["lerobot_v3"]
+        cfg.export.export_robot_replay = False
+        cfg.export.emit_gate_artifacts = False
+        cfg.export.generate_dataset_card = True
+    elif t == "standard":
+        cfg.export.formats = ["lerobot_v3", "mcap"]
+        cfg.export.export_robot_replay = True
+        cfg.export.emit_gate_artifacts = True
+        cfg.export.generate_dataset_card = True
+    elif t != "full":
+        raise ValueError(f"Unknown export tier '{tier}' (expected train_only, qa_sample, minimal, standard, or full)")
     return cfg
