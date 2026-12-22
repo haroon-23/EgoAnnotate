@@ -43,10 +43,6 @@ gpu = [
     "num2words>=0.5.13",
     "qwen-vl-utils==0.0.14",
 ]
-da3 = [
-    # Install --no-deps in commercial/Kaggle builds to avoid GPL-3.0 `evo` and `xformers`/`open3d`.
-    "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4",
-]
 v4 = [
     "rtmlib>=0.0.13",
     "onnxruntime-gpu>=1.19.0",
