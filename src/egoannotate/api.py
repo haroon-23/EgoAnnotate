@@ -54,7 +54,29 @@ def annotate_video(
     report = pipe.run_video(Path(video_path), out_p, episode_id=episode_id)
 
     if generate_qa_artifacts:
-        report["qa_artifacts"] = export_qa_artifacts(out_p, render_overlay=cfg.export.render_qa_overlay, privacy_cfg=cfg.privacy)
+        qa_enabled_in_profile = any(
+            bool(getattr(cfg.export, flag, False))
+            for flag in (
+                "render_qa_overlay",
+                "export_3d_viewer",
+                "generate_html_report",
+                "export_robot_replay",
+            )
+        )
+        if not qa_enabled_in_profile:
+            report["qa_artifacts"] = {"skipped": "qa_disabled_in_profile"}
+        elif "parquet_json" not in cfg.export.formats:
+            raise ValueError(
+                "QA artifact export requested (profile QA flag enabled), "
+                "but 'parquet_json' is not in cfg.export.formats; "
+                "add 'parquet_json' to export.formats or disable profile QA flags / pass --no-qa."
+            )
+        else:
+            report["qa_artifacts"] = export_qa_artifacts(
+                out_p,
+                render_overlay=cfg.export.render_qa_overlay,
+                privacy_cfg=cfg.privacy,
+            )
     return report
 
 

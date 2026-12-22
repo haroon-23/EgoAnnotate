@@ -32,11 +32,11 @@ jobs:
           pip install --no-deps "lerobot==0.4.4"
           python -c "import torch, torchvision, datasets, av; from lerobot.datasets.lerobot_dataset import LeRobotDataset; print('OK:', torch.__version__, torchvision.__version__, datasets.__version__, av.__version__)"
       - name: Ruff lint
-        run: ruff check --target-version py310 src/egoannotate scripts/download_models.py tests/test_no_fakes.py tests/v3 tests/test_v5_sota_upgrades.py tests/test_v5_v2a_harness.py
+        run: ruff check --target-version py310 src/egoannotate scripts/download_models.py tests/test_no_fakes.py tests/test_da3_metric.py tests/test_v5_qa_export_guard.py tests/v3 tests/test_v5_sota_upgrades.py tests/test_v5_v2a_harness.py
       - name: Mypy static type check
         run: mypy --ignore-missing-imports src/egoannotate scripts/download_models.py
       - name: Anti-fake, v3 & v5 commercial test suite
-        run: pytest -q tests/test_no_fakes.py tests/v3 tests/test_v5_sota_upgrades.py tests/test_v5_v2a_harness.py
+        run: pytest -q tests/test_no_fakes.py tests/test_da3_metric.py tests/test_v5_qa_export_guard.py tests/v3 tests/test_v5_sota_upgrades.py tests/test_v5_v2a_harness.py
       - name: Static & gate self-test verification (G01 + G21)
         run: |
           python gates/g01_no_hardcoded_verdicts.py
