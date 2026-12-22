@@ -192,6 +192,7 @@ class EgoAnnotateV3Pipeline:
         language: HierarchicalLanguage,
         scale_prov: ScaleProvenance,
         fps_ratio: float = 1.0,
+        intrinsics: Any = None,
     ) -> dict[str, Any]:
         """Run cached, batched CUDA Qwen3-VL, Grounding DINO, SAM 2.1, and MoGe-2/DA3Metric."""
         use_vllm_remote = self.cfg.semantic.vlm_backend == "qwen3_vl_vllm" and bool(
@@ -230,6 +231,12 @@ class EgoAnnotateV3Pipeline:
         kf_items = sorted(kf_images.items(), key=lambda kv: kv[0])
         kf_keys = [fi for fi, _ in kf_items]
         kf_bgrs = [bgr for _, bgr in kf_items]
+        # Keyframes are decoded raw: undistort them like stage-1 frames before any pixel is lifted to 3D.
+        calibrated = intrinsics is not None and intrinsics.source == "calibrated_yaml"
+        if calibrated and any(abs(c) > 1e-6 for c in intrinsics.dist_coeffs):
+            from src.egoannotate.video_io import undistort_frame_universal
+
+            kf_bgrs = [undistort_frame_universal(b, intrinsics) for b in kf_bgrs]
         frames_by_idx = {f.frame_idx: f for f in frames}
 
         batch_scale = max(0.25, float(os.environ.get("EGOANNOTATE_BATCH_SCALE", "1.0")))
@@ -571,6 +578,12 @@ class EgoAnnotateV3Pipeline:
                     device="cuda",
                     mixed_precision=self.cfg.runtime.mixed_precision,
                 )
+                # Fisheye/equirectangular undistortion yields a new K we do not track, so treat as uncalibrated.
+                if calibrated and intrinsics.lens_type in ("pinhole", "wide_fov"):
+                    da3_runner.calibrated_k = (
+                        intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy,
+                        intrinsics.width, intrinsics.height,
+                    )
                 depth_outs = da3_runner.infer_batch(kf_bgrs, batch_size=depth_bs)
                 actual_backend = da3_runner.backend_used
             else:
@@ -600,7 +613,7 @@ class EgoAnnotateV3Pipeline:
                 actual_backend = "depth_anything_v2_small_apache"
 
             med_depths = [float(o["median_depth_m"]) for o in depth_outs]
-            is_metric = any(bool(o.get("is_metric", False)) for o in depth_outs)
+            is_metric = bool(depth_outs) and all(bool(o.get("is_metric", False)) for o in depth_outs)
             if depth_outs:
                 k_mean = np.mean([o["intrinsics_3x3"] for o in depth_outs], axis=0)
                 scale_prov.estimated_intrinsics_3x3 = [
@@ -1079,6 +1092,7 @@ class EgoAnnotateV3Pipeline:
             language,
             scale_prov,
             fps_ratio=fps_ratio,
+            intrinsics=reader.intrinsics,
         )
         stage_timings["stage2b_gpu_enrichment_s"] = round(time.perf_counter() - t_gpu, 3)
 

@@ -308,7 +308,15 @@ class MoGe2MetricDepthGPU:
 
 
 class DA3MetricLargeGPU:
-    """Apache-2.0 depth-anything/DA3METRIC-LARGE metric depth runner with safe fallback."""
+    """Apache-2.0 depth-anything/DA3METRIC-LARGE metric depth runner. Fails loudly: there is no fallback model.
+
+    The network predicts canonical depth for a 300 px focal length:
+    metres = output * focal_px_at_processing_resolution / 300.
+    Set ``calibrated_k`` to (fx, fy, cx, cy, width, height) of the frames passed to ``infer_batch``.
+    Without it the focal length is guessed and every result carries ``is_metric=False``.
+    """
+
+    CANONICAL_FOCAL_PX = 300.0
 
     def __init__(
         self,
@@ -321,8 +329,8 @@ class DA3MetricLargeGPU:
         self.dtype = _resolve_torch_dtype(mixed_precision, self.device)
         self.model_id = model_id
         self.backend_used = "da3_metric_large_apache"
+        self.calibrated_k: tuple[float, float, float, float, int, int] | None = None
         self._da3_model: Any | None = None
-        self._fallback: DepthAnythingV2SmallGPU | None = None
 
         cache_key = ("da3_metric", model_id, self.device, str(self.dtype))
         if _cache_enabled() and cache_key in _MODEL_CACHE:
@@ -334,15 +342,26 @@ class DA3MetricLargeGPU:
 
             model = DepthAnything3.from_pretrained(model_id).to(self.device)
             model.eval()
-            self._da3_model = model
-            if _cache_enabled():
-                _MODEL_CACHE[cache_key] = (model, None)
-        except (ImportError, RuntimeError, OSError, ValueError):
-            self.backend_used = "depth_anything_v2_small_fallback"
-            self._fallback = DepthAnythingV2SmallGPU(
-                device=self.device,
-                mixed_precision=mixed_precision,
-            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"DA3 metric depth unavailable ({type(exc).__name__}: {exc}). "
+                'Install with: pip install -e ".[gpu]"'
+            ) from exc
+        self._da3_model = model
+        if _cache_enabled():
+            _MODEL_CACHE[cache_key] = (model, None)
+
+    def _intrinsics_for(self, w: int, h: int) -> np.ndarray:
+        if self.calibrated_k is None:
+            f_px = 0.85 * float(max(h, w))
+            fx, fy, cx, cy = f_px, f_px, w * 0.5, h * 0.5
+        else:
+            fx, fy, cx, cy, cal_w, cal_h = self.calibrated_k
+            sx, sy = w / float(cal_w), h / float(cal_h)
+            if abs(sx / sy - 1.0) > 0.01:
+                raise ValueError(f"Calibration is {cal_w}x{cal_h} but frames are {w}x{h}: aspect ratio differs")
+            fx, fy, cx, cy = fx * sx, fy * sy, cx * sx, cy * sy
+        return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
 
     def infer_batch(
         self,
@@ -351,67 +370,42 @@ class DA3MetricLargeGPU:
     ) -> list[dict[str, Any]]:
         if not frames_bgr:
             return []
+        assert self._da3_model is not None
         out_list: list[dict[str, Any]] = []
-        if self._da3_model is not None:
-            pil_imgs = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in frames_bgr]
-            for start in range(0, len(pil_imgs), max(1, batch_size)):
-                chunk_imgs = pil_imgs[start : start + batch_size]
-                chunk_bgr = frames_bgr[start : start + batch_size]
-                pred = self._da3_model.inference(chunk_imgs)
-                depths = np.asarray(pred.depth, dtype=np.float32)
-                for idx, bgr in enumerate(chunk_bgr):
-                    h, w = bgr.shape[:2]
-                    dmap = depths[idx] if depths.ndim == 3 else depths
-                    f_px = 0.85 * float(max(h, w))
-                    k_px = np.array(
-                        [[f_px, 0.0, w * 0.5], [0.0, f_px, h * 0.5], [0.0, 0.0, 1.0]],
-                        dtype=np.float32,
-                    )
-                    normals = _compute_normals_from_depth(dmap, k_px)
-                    valid = np.isfinite(dmap) & (dmap > 0.05)
-                    med = float(np.median(dmap[valid])) if np.any(valid) else 1.0
-                    mean_n = (
-                        normals[valid].mean(axis=0).tolist() if np.any(valid) else [0.0, 0.0, 1.0]
-                    )
-                    out_list.append(
-                        {
-                            "depth_m": dmap,
-                            "normal_map": normals,
-                            "valid_mask": valid,
-                            "intrinsics_3x3": k_px,
-                            "median_depth_m": round(med, 4),
-                            "mean_normal": [round(float(v), 4) for v in mean_n],
-                            "is_metric": True,
-                            "backend": self.backend_used,
-                        }
-                    )
-            return out_list
-
-        assert self._fallback is not None
-        dmaps = self._fallback.estimate_depth_batch(frames_bgr, batch_size=batch_size)
-        for bgr, dmap in zip(frames_bgr, dmaps):
-            h, w = bgr.shape[:2]
-            f_px = 0.85 * float(max(h, w))
-            k_px = np.array(
-                [[f_px, 0.0, w * 0.5], [0.0, f_px, h * 0.5], [0.0, 0.0, 1.0]],
-                dtype=np.float32,
-            )
-            normals = _compute_normals_from_depth(dmap, k_px)
-            valid = np.isfinite(dmap) & (dmap > 0.05)
-            med = float(np.median(dmap[valid])) if np.any(valid) else 1.0
-            mean_n = normals[valid].mean(axis=0).tolist() if np.any(valid) else [0.0, 0.0, 1.0]
-            out_list.append(
-                {
-                    "depth_m": dmap,
-                    "normal_map": normals,
-                    "valid_mask": valid,
-                    "intrinsics_3x3": k_px,
-                    "median_depth_m": round(med, 4),
-                    "mean_normal": [round(float(v), 4) for v in mean_n],
-                    "is_metric": False,
-                    "backend": self.backend_used,
-                }
-            )
+        step = max(1, batch_size)
+        for start in range(0, len(frames_bgr), step):
+            chunk_bgr = frames_bgr[start : start + step]
+            pred = self._da3_model.inference([Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in chunk_bgr])
+            raw = np.asarray(pred.depth, dtype=np.float32)
+            if raw.ndim != 3 or raw.shape[0] != len(chunk_bgr):
+                raise RuntimeError(f"Unexpected DA3 depth shape {raw.shape} for {len(chunk_bgr)} frames")
+            sky = getattr(pred, "sky", None)
+            for idx, bgr in enumerate(chunk_bgr):
+                h, w = bgr.shape[:2]
+                proc_h, proc_w = raw[idx].shape
+                k_px = self._intrinsics_for(w, h)
+                focal_proc = 0.5 * (float(k_px[0, 0]) * proc_w / w + float(k_px[1, 1]) * proc_h / h)
+                metres = raw[idx] * np.float32(focal_proc / self.CANONICAL_FOCAL_PX)
+                dmap = cv2.resize(metres, (w, h), interpolation=cv2.INTER_LINEAR)
+                normals = _compute_normals_from_depth(dmap, k_px)
+                valid = np.isfinite(dmap) & (dmap > 0.05)
+                if sky is not None:
+                    sky_full = cv2.resize(np.asarray(sky[idx], dtype=np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+                    valid &= sky_full == 0
+                med = float(np.median(dmap[valid])) if np.any(valid) else 1.0
+                mean_n = normals[valid].mean(axis=0).tolist() if np.any(valid) else [0.0, 0.0, 1.0]
+                out_list.append(
+                    {
+                        "depth_m": dmap,
+                        "normal_map": normals,
+                        "valid_mask": valid,
+                        "intrinsics_3x3": k_px,
+                        "median_depth_m": round(med, 4),
+                        "mean_normal": [round(float(v), 4) for v in mean_n],
+                        "is_metric": self.calibrated_k is not None and bool(np.any(valid)),
+                        "backend": self.backend_used,
+                    }
+                )
         return out_list
 
 
