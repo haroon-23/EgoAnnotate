@@ -20,7 +20,17 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on Python 3.10 and Python 3.11 
 ## 3. Metric Depth Verification Contract
 
 - **Math contract (CPU, mocked network):** `tests/test_da3_metric.py` (8 passed, enforced in CI) verifies `focal_px_at_processing_resolution / 300.0` scaling, full-frame bilinear resize, aspect-ratio mismatch rejection, sky masking, loud load failure, and `is_metric=False` whenever `calibrated_k` is absent.
-- **Physical accuracy proof (GPU, real weights — `tests/gpu/test_da3_metric_real.py`):** **Status: `PENDING` (UNVERIFIED)**. Requires `>= 3` distinct tape-measured distances on undistorted calibrated frames with max relative median error `<= 10%` in the central `20% x 20%` ROI. Until recorded as PASS with raw logs, all monocular depth outputs are reported as unverified for physical metric accuracy.
+- **Physical accuracy proof (GPU, real weights — `tests/gpu/test_da3_metric_real.py`):** **Status: `FAIL` on `v5.0.1` (`93d0d9b`) — PHYSICAL METRIC DEPTH REMAINS `UNVERIFIED`.** Requires `>= 3` distinct physically tape-measured distances on undistorted calibrated frames with max relative median error `<= 10%` in the central `20% x 20%` ROI.
+  - **Run (Phase 7b):** Kaggle T4 (`133.8s`, `v5.0.1` / `93d0d9b`, `DA3_REAL_DIR` set, not skipped, `pytest`: `1 failed, 1 warning in 17.09s`, `PHASE 7b VERDICT: FAIL`).
+  - **Calibration & capture caveats:** `views=60 (detected=70)`, `rms=0.202px`, `size=(1280, 720)`, `fx=1111.24`, `fy=1110.39`, `cx=640.82`, `cy=360.21`, `fx/fy=1.0008`. Shot distances were measured via iPhone Measure app (not a physical tape measure), and PNGs were asymmetrically cropped `1280 -> 1024` wide with `cx` adjusted per crop (`542.82`–`614.82`).
+  - **Measured per-shot relative errors (`median(ROI) / distance_m - 1.0`) and predicted depths:**
+    - `035_a.png` (`0.35 m`): `+129.74%` (`1.297353`, predicted `0.804 m`)
+    - `035_table.png` (`0.35 m`): `+111.38%` (`1.113761`, predicted `0.740 m`)
+    - `060_a.png` (`0.60 m`): `+42.45%` (`0.424459`, predicted `0.855 m`)
+    - `060_table.png` (`0.60 m`): `+40.73%` (`0.407303`, predicted `0.844 m`)
+    - `100_a.png` (`1.00 m`): `+38.64%` (`0.386374`, predicted `1.386 m`)
+    - `100_table.png` (`1.00 m`): `+36.53%` (`0.365340`, predicted `1.365 m`)
+  - **Fit & status:** All-6 OLS fit `pred = 0.9651 * d + 0.3718 m` (`R^2 = 0.9224`); `0.60–1.00 m` behaves as a `~1.40x` scale factor (`1.365x–1.424x`, slope `1.316`, intercept `+0.060 m`) while `0.35 m` collapses toward `0.74–0.80 m`. Root-cause isolation (`DA3MetricLargeGPU` scaling audit + physical tape re-capture without asymmetric cropping) is open; monocular depth remains strictly `UNVERIFIED` for physical metric accuracy.
 
 ## 4. Live GPU Verification Results (Kaggle Version 3 — `v5.0.0` / `e17b6dd`)
 
