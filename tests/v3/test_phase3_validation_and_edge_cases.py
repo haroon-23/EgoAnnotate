@@ -167,9 +167,9 @@ def test_edge_case_occlusion_and_missing_vs_calibrated_intrinsics(tmp_path: Path
 
     vo = MonocularWorldVO(cfg.geometry, est_cal)
     prov_depth = vo.build_scale_provenance(est_cal, "depth_anything_v2_small_apache")
-    assert prov_depth.scale_source == "calibrated_intrinsics_and_metric_depth"
-    assert prov_depth.is_calibrated_metric is True
-    assert prov_depth.scale_uncertainty_pct == 5.0
+    assert prov_depth.scale_source == "metric_depth_and_palm_prior"
+    assert prov_depth.is_calibrated_metric is False
+    assert prov_depth.scale_uncertainty_pct == 7.5
 
     # 2. Occluded / heavily truncated hand sequence
     occ_frames = [

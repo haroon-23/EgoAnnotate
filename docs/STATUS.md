@@ -12,7 +12,7 @@
 | Subsystem | Live In-Process? | Default Backend (`gpu_t4_strict_clean`) | Current Status | Known Limits / Fallbacks |
 |---|---|---|---|---|
 | Commercial IP Firewall | Yes | `registry.py` (`CommercialLicenseError`) | Verified in CI & Kaggle V3 (`e17b6dd`) | Blocks MoGe-2, Unik3D, DA-V2-Large, MANO in strict mode |
-| Depth Estimation | Yes | `da3_metric_large_apache` | Verified in CI (`test_da3_metric.py`) & Kaggle V3 (0 fallbacks, `1.34 GB` preflight peak VRAM) | `is_metric=True` requires `calibrated_yaml` pinhole/wide-FOV intrinsics; tape-measured physical proof (`tests/gpu/test_da3_metric_real.py`) is **PENDING** |
+| Depth Estimation | Yes | `da3_metric_large_apache` | Verified in CI (`test_da3_metric.py`) & Kaggle V3 (0 fallbacks, `1.34 GB` preflight peak VRAM); Phase 7b physical check **FAIL** | **Strictly relative (`is_metric=False`)** even with `calibrated_yaml` (uncropped drift `-25.8%` to `+25.3%`); metric tier deferred to calibrated stereo+IMU (Step 6) |
 | Hand Pose (2D/3D) | Yes (`mediapipe_hands`) / Sidecar (`egohand_soma_apache`) | `mediapipe_hands` (`0.10.21`) | Verified in CI & Kaggle V3 (`gpu_t4_strict_clean`: 0 fallbacks) | `gpu_v5_sota` degrades `egohand_soma_apache -> mediapipe_hands_fallback` when no live checkpoint/sidecar is supplied |
 | Camera Pose / VO | Yes (`opencv_essential_vo`) / Sidecar (`vipe_apache`) | `opencv_essential_vo` | Verified in CI & Kaggle V3 (`gpu_t4_strict_clean`: 0 fallbacks) | `gpu_v5_sota` degrades `vipe_apache -> opencv_essential_vo_pgo` when no clean-IP ViPE sidecar is supplied |
 | Object Detection & Mask Tracking | Yes | `grounding_dino_apache` + `sam21_apache` | Verified in CI & Kaggle V3 (`gpu_t4_strict_clean`: `rc=0`, 0 fallbacks) | T4 16 GB requires `EGOANNOTATE_MODEL_CACHE=0` and `EGOANNOTATE_BATCH_SCALE=0.25` |
@@ -26,7 +26,7 @@
 
 ## Active Post-BRONZE / On-Prem Blockers
 
-1. **Physical Metric-Depth Proof (Phase 7b):** `tests/gpu/test_da3_metric_real.py` (`<= 10%` error across `>= 3` tape-measured distances) has not yet been executed on real hardware. No dataset may claim verified metric depth until it passes.
+1. **Metric Depth Policy (Phase 7b FAIL -> Option 2 Adopted):** Real-weight `tests/gpu/test_da3_metric_real.py` failed on both cropped (`+36.5%` to `+129.7%`) and uncropped `1280x720` frames (`-25.8%` to `+25.3%`, `3/6` within `10%`, `ego_m == off_m`). Monocular DA3 is permanently locked to `is_metric=False` even with `calibrated_yaml`; calibrated stereo+IMU is the designated metric tier (Step 6). No monocular run may claim physical metric depth.
 2. **Human Gold Set (S4):** `g05_chirality` and `g18_gold_set` are `UNVERIFIED_REQUIRES_HUMAN_GOLD`. Blind human annotations on real clips are required before awarding `GOLD_CALIBRATED`.
 3. **On-Prem GPL-3.0 Hygiene (`evo` and `plyfile`):** S2 AST scan confirmed `depth_anything_3/utils/pose_align.py:18` imports `evo.core.trajectory.PosePath3D` at module import time (`evo` is GPL-3.0; stubbed in Kaggle V2/V3, real package absent). Upstream `depth_anything_3/utils/export` also imports `plyfile` (GPL-3.0). Both must be stripped via a trimmed Apache-2.0 internal wheel or direct weight loader before shipping containers/environments to customer on-prem GPUs.
 4. **Export Throughput Optimization:** `gpu_t4_strict_clean` measured `15.93 GPU-h/video-h` on 1x T4 in Kaggle V3 (`v5` measured `12.83 GPU-h/video-h`; V2 per-stage telemetry showed `S4_Export=1929.8s` + `S1=500.1s` vs `S2b_GPU=233.7s` on `clip1`). Export/CPU optimization is the primary compute cost lever.

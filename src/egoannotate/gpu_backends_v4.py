@@ -308,12 +308,14 @@ class MoGe2MetricDepthGPU:
 
 
 class DA3MetricLargeGPU:
-    """Apache-2.0 depth-anything/DA3METRIC-LARGE metric depth runner. Fails loudly: there is no fallback model.
+    """Apache-2.0 depth-anything/DA3METRIC-LARGE monocular depth runner. Fails loudly: there is no fallback model.
 
     The network predicts canonical depth for a 300 px focal length:
-    metres = output * focal_px_at_processing_resolution / 300.
+    depth = output * focal_px_at_processing_resolution / 300.
     Set ``calibrated_k`` to (fx, fy, cx, cy, width, height) of the frames passed to ``infer_batch``.
-    Without it the focal length is guessed and every result carries ``is_metric=False``.
+    Monocular DA3 outputs are strictly locked to ``is_metric=False`` even with ``calibrated_k``
+    after Phase 7b physical validation failed (>20% scene-dependent drift on uncropped frames);
+    verified metric depth requires calibrated external depth / stereo+IMU sensors.
     """
 
     CANONICAL_FOCAL_PX = 300.0
@@ -402,7 +404,7 @@ class DA3MetricLargeGPU:
                         "intrinsics_3x3": k_px,
                         "median_depth_m": round(med, 4),
                         "mean_normal": [round(float(v), 4) for v in mean_n],
-                        "is_metric": self.calibrated_k is not None and bool(np.any(valid)),
+                        "is_metric": False,
                         "backend": self.backend_used,
                     }
                 )

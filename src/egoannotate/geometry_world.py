@@ -324,15 +324,13 @@ class MonocularWorldVO:
         intrinsics: CameraIntrinsicsModel,
         depth_backend: str,
     ) -> ScaleProvenance:
-        has_metric_depth = depth_backend not in ("none", "", "disabled")
+        has_monocular_depth = depth_backend not in ("none", "", "disabled")
         is_cal = intrinsics.source == "calibrated_yaml"
-        if is_cal and has_metric_depth:
-            source = "calibrated_intrinsics_and_metric_depth"
-            unc = 5.0
-            is_metric = True
-        elif has_metric_depth:
+        if has_monocular_depth:
+            # Monocular depth is strictly relative (is_metric=False) even with calibrated_yaml.
+            # Calibrated metric scale is set only by external metric depth / stereo+IMU sensors.
             source = "metric_depth_and_palm_prior"
-            unc = 8.5
+            unc = 8.5 if not is_cal else 7.5
             is_metric = False
         else:
             source = "anthropometric_palm_prior_only"
